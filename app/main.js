@@ -12,6 +12,7 @@ const fs = require("node:fs");
 const { app, BrowserWindow, ipcMain, shell } = require("electron");
 
 const { RecoveryController } = require("./backend/ipc");
+const uiShots = require("./backend/ui-shots");
 const { PROJECT_ROOT } = require("./backend/paths");
 const paths = require("./backend/paths");
 const { runVerify } = require("./backend/verify");
@@ -134,6 +135,17 @@ async function waitForWindow(timeoutMs) {
  */
 async function runUiCheck({ shot }) {
   const issues = [];
+  // Every screenshot this run writes, in order. Collected here (rather than
+  // only in `extraShots`) so the caller can prove all of them landed inside the
+  // project under distinct names.
+  const writtenShots = [];
+  /** Write one shot and record it; a failure becomes an issue, never a throw. */
+  const takeShot = (target, image) => {
+    const written = uiShots.writeShot(target, image.toPNG(), PROJECT_ROOT);
+    writtenShots.push(written.file);
+    if (written.ok !== true) issues.push(written.error);
+    return written;
+  };
   // Evidence that the registry scan really ran and rendered, so the digest can
   // show it instead of just "no issues".
   let scanResult;
@@ -621,7 +633,7 @@ async function runUiCheck({ shot }) {
     })()`);
     if (cookieCardFound !== true) issues.push("快速恢复面板里找不到「残留的登录 cookie」卡片");
     await sleep(500);
-    fs.writeFileSync(shot.replace(/\.png$/i, "-cookie-card.png"), (await win.webContents.capturePage()).toPNG());
+    takeShot(uiShots.shotSibling(shot, "cookie-card"), await win.webContents.capturePage());
   }
 
   // Same reason as above: 「更新恢复器」 sits at the bottom of 诊断, so a
@@ -638,7 +650,7 @@ async function runUiCheck({ shot }) {
     })()`);
     if (selfUpdateFound !== true) issues.push("诊断面板里找不到「更新恢复器」卡片");
     await sleep(500);
-    fs.writeFileSync(shot.replace(/\.png$/i, "-self-update.png"), (await win.webContents.capturePage()).toPNG());
+    takeShot(uiShots.shotSibling(shot, "self-update"), await win.webContents.capturePage());
   }
 
   // 联网插件 rows carry the registry verdict inline, so capture that list
@@ -655,7 +667,7 @@ async function runUiCheck({ shot }) {
     })()`);
     if (scrolled !== true) issues.push("插件管理面板里找不到「联网插件」分组");
     await sleep(400);
-    fs.writeFileSync(shot.replace(/\.png$/i, "-registry-rows.png"), (await win.webContents.capturePage()).toPNG());
+    takeShot(uiShots.shotSibling(shot, "registry-rows"), await win.webContents.capturePage());
   }
 
   await win.webContents.executeJavaScript("document.querySelector('[data-action=\"tab\"][data-arg=\"restart\"]').click()");
@@ -663,15 +675,19 @@ async function runUiCheck({ shot }) {
 
   // Capture each panel that gained a one-click button (plus the overview
   // panel), so a ui-check run also leaves visual evidence for those screens.
+  // 环境备份 is deliberately NOT here: it is captured below, together with its
+  // assertions, under the name the README links to (`backup-tab`). Listing it
+  // in both places used to produce two byte-identical screenshots of the same
+  // panel, which is exactly the kind of duplicate the name-uniqueness check now
+  // has to tolerate.
   const extraShots = {};
-  for (const [panelId, suffix] of [["quick", "quick"], ["plugins", "plugins"], ["awesome", "awesome"], ["checkpoints", "checkpoints"], ["backup", "backup"], ["data", "data"], ["diagnostics", "diagnostics"]]) {
+  for (const [panelId, suffix] of [["quick", "quick"], ["plugins", "plugins"], ["awesome", "awesome"], ["checkpoints", "checkpoints"], ["data", "data"], ["diagnostics", "diagnostics"]]) {
     await win.webContents.executeJavaScript(`document.querySelector('[data-action="tab"][data-arg="${panelId}"]').click()`);
     await sleep(400);
-    const file = shot.replace(/\.png$/i, `-${suffix}.png`);
+    const file = uiShots.shotSibling(shot, suffix);
     const image = await win.webContents.capturePage();
-    fs.mkdirSync(path.dirname(file), { recursive: true });
-    fs.writeFileSync(file, image.toPNG());
-    extraShots[suffix] = { file, bytes: fs.statSync(file).size };
+    const written = takeShot(file, image);
+    extraShots[suffix] = { file: written.file, bytes: written.bytes };
   }
 
   await win.webContents.executeJavaScript("document.querySelector('[data-action=\"tab\"][data-arg=\"restart\"]').click()");
@@ -701,9 +717,7 @@ async function runUiCheck({ shot }) {
     if (revertButton?.disabled === true) issues.push("「还原补丁」按钮被禁用，但存在备份");
   }
 
-  const image = await win.webContents.capturePage();
-  fs.mkdirSync(path.dirname(shot), { recursive: true });
-  fs.writeFileSync(shot, image.toPNG());
+  takeShot(shot, await win.webContents.capturePage());
 
   // 环境备份: a read-only panel, so the assertions are about content reaching
   // the DOM. The two export buttons must both be there — "含凭据" is a separate,
@@ -728,7 +742,7 @@ async function runUiCheck({ shot }) {
     // worst outcome of this feature, so the default wording is asserted.
     if (!backupPanel.text.includes("不含凭据")) issues.push("面板没有声明「不含凭据」");
     const image2 = await win.webContents.capturePage();
-    fs.writeFileSync(shot.replace(/\.png$/i, "-backup-tab.png"), image2.toPNG());
+    takeShot(uiShots.shotSibling(shot, "backup-tab"), image2);
   }
 
   return {
@@ -748,6 +762,7 @@ async function runUiCheck({ shot }) {
     scanResult: scanResult ?? null,
     awesome: awesomePanel === null ? null : { actions: awesomePanel.actions, text: awesomePanel.text.slice(0, 400) },
     extraShots,
+    writtenShots,
     shot,
     shotBytes: fs.statSync(shot).size,
   };
@@ -927,7 +942,12 @@ const ready = (async () => {
 
 /** Drives the already-rendered window and reports; only `--ui-check` calls this. */
 async function startUiCheck() {
-  const shot = argvValue("--ui-shot=") ?? path.join(PROJECT_ROOT, ".runtime", "ui-restart-tab.png");
+  // Screenshots belong to the checkout, never to the directory the shell
+  // happened to be in. `ui-shots` collapses `--ui-shot=` into a path inside
+  // PROJECT_ROOT (reporting when it had to redirect) and guarantees `.png`,
+  // which is what keeps the eleven shots from overwriting each other.
+  const shotPlan = uiShots.resolveShot(argvValue("--ui-shot="), PROJECT_ROOT);
+  const shot = shotPlan.file;
   // A UI check must not rewrite the user's saved selection. It used to: a run
   // with `--home=…\fixture-home --profile=demo` persisted both, and because
   // the run also deletes that fixture, the next normal launch opened every
@@ -942,6 +962,26 @@ async function startUiCheck() {
   }
   try {
     const outcome = await runUiCheck({ shot });
+    if (shotPlan.redirected === true) {
+      // Not a failure — the run did the right thing — but it must be visible,
+      // otherwise "my --ui-shot was ignored" looks like a bug later.
+      outcome.shotRedirected = shotPlan.note;
+      process.stderr.write(`ui-check: ${shotPlan.note}\n`);
+    }
+    outcome.shotDir = path.dirname(shot);
+    // The whole point of this run: nothing it writes may live outside the
+    // checkout. Assert that from the files actually on disk, not from intent.
+    // `writtenShots` is the authoritative list — it also covers the shots that
+    // failed to write, which `extraShots` would miss by definition.
+    const shotFiles = outcome.writtenShots ?? [shot];
+    const outside = shotFiles.filter((file) => typeof file !== "string" || !uiShots.isInside(PROJECT_ROOT, file));
+    if (outside.length > 0) outcome.issues.push(`截图写到了工程目录之外: ${outside.join(", ")}`);
+    // Distinct names, or the eleven screenshots collapse into one file and the
+    // evidence for ten panels is silently gone (the v1.10.3 suffix bug).
+    const unique = new Set(shotFiles.map((file) => String(file).toLowerCase()));
+    if (unique.size !== shotFiles.length) {
+      outcome.issues.push(`截图文件名重复，后写的会覆盖先写的: ${shotFiles.length} 张只有 ${unique.size} 个名字`);
+    }
     try {
       const configAfter = fs.readFileSync(configFile);
       const unchanged = configBefore !== undefined && configBefore.equals(configAfter);

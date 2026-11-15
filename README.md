@@ -53,8 +53,9 @@ setup-runtime.cmd --list
 .runtime\dsh-recovery.exe --verify
 
 :: 无窗口界面自检：真的开一次窗口、点开「重启按钮」页签、断言页签/桥接口/按钮状态并截图
-.runtime\dsh-recovery.exe --ui-check              :: 截图默认写 .runtime\ui-restart-tab.png
-.runtime\dsh-recovery.exe --ui-check --ui-shot=D:\shot.png
+.runtime\dsh-recovery.exe --ui-check              :: 截图落在 .runtime\ui-check\（11 张）
+.runtime\dsh-recovery.exe --ui-check --ui-shot=D:\Workspace\shots\my-run.png
+                                                   :: 指到工程外会被改写到 .runtime\ui-check\my-run.png
 ```
 
 > 这三条自检在 PowerShell 里要**先清掉 `ELECTRON_RUN_AS_NODE`**
@@ -476,8 +477,10 @@ dsh-recovery/
     make-icon.py          重新生成 app/assets 下的 icon.png / icon.ico（Pillow）
   restart-button/         重启按钮补丁：lib/（asar + patch 库 + 载荷生成 + 命令行）、payload/、backup/、*.cmd
   .runtime/               生成的 Electron 运行时 + resources/app 目录联接 + userdata
-                          以及 --ui-check 的截图（ui-restart-tab*.png，docs/ 里的图即由此导出）
+                          以及 --ui-check 的截图（.runtime\ui-check\*.png，docs/ 里的图即由此导出）
+                          与临时副本（.runtime\tmp\，cookie 分析用，用完即删）
   docs/                   README 用的界面截图
+  test/                  node --test 的回归测试（awesome.test.js / ui-shots.test.js）
   diagnostics/            导出的诊断包（按需创建）
   backups/                环境备份的 .zip（按需创建，已在 .gitignore 中）
   cookie-backups/         清理残留 cookie 前留的原文件副本（按需创建，含登录凭据，已忽略）
@@ -503,6 +506,26 @@ dsh-recovery/
 - 自动扫描只找常见根目录下的一层子目录；装在别处需要用**诊断 → 安装位置**手动指定（见上）。
 
 ## 版本记录
+
+### 2026-11-14 · v1.10.5 · 截图不再写到工程外（修 `--ui-shot` 让十一张图互相覆盖）
+
+- **症状**：`D:\Workspace\DeepSeek` 出现过一张没有扩展名的 PNG，内容是「环境备份」页签。
+  它不是谁手动存的，是 `--ui-check` 的产物。
+- **根因**：附加截图用 `shot.replace(/\.png$/i, "-backup-tab.png")` 派生文件名。路径没有
+  `.png` 后缀时这个正则**什么也不匹配**，于是十一张截图全写到同一个路径，每次覆盖上一次，
+  最后活下来的必然是最后拍的那张（环境备份）。再加上 `--ui-shot=` 接受任意绝对路径，
+  文件就落到了工程外面。
+- **修法**：新增 `app/backend/ui-shots.js`，把「截图写到哪」收成一处：
+  - `resolveShot()` 保证输出**必定在工程内**（默认 `.runtime\ui-check\`；`--ui-shot=` 指到
+    外面时改写到工程内并在 stderr 说明，不静默丢弃）；并强制补 `.png`。
+  - `shotSibling()` 用 `path.parse` 拼后缀，不再依赖正则命中，永远以 `.png` 结尾。
+  - `writeShot()` 是最后一道闸：目标不在工程内就**拒绝写入**并返回错误，不 `mkdir`。
+- **自检加断言**：`--ui-check` 结束前用磁盘上真实的截图列表核对两件事——全部在工程内、
+  文件名两两不同（11 张必须有 11 个名字）。任一不满足即判失败，不会再有「看起来跑过了」。
+- **顺带**：残留 cookie 分析用的临时副本从系统 `%TEMP%` 移到 `.runtime\tmp\`（那是登录凭据，
+  不该散落在系统临时目录里），仍在 `finally` 中删除。
+- 新增 `test/ui-shots.test.js`（8 项）：默认落点、`--ui-shot=` 的三种形态、扩展名兜底、
+  十一张不同名、`isInside` 不误判前缀相同的兄弟目录、`writeShot` 拒绝外部路径。
 
 ### 2026-11-14 · v1.10.4 · 适配 DSH 0.2.2-rc.3、启动守卫、修「升级后仍显示可升级」
 

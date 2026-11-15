@@ -33,6 +33,7 @@ const os = require("node:os");
 const path = require("node:path");
 
 const { ensureDir, fileSizeOrZero, formatBytes, isFile, timestampId } = require("./util");
+const { PROJECT_ROOT } = require("./paths");
 
 const APP_DIR_NAME = path.join("@deepseek-ai", "dsh-desktop");
 const NETWORK_DIR = "Network";
@@ -130,7 +131,12 @@ function loadSqlite() {
 function readJar(file) {
   const sqlite = loadSqlite();
   if (sqlite.ok !== true) return { ok: false, reason: sqlite.reason };
-  const temp = path.join(os.tmpdir(), `dsh-cookies-${process.pid}-${Date.now()}.db`);
+  // The working copy stays inside the checkout (`.runtime\tmp`), not in the
+  // system temp dir: a cookie jar is login credentials, and a copy left behind
+  // in %TEMP% by a crash is exactly the kind of stray credential we tell the
+  // user to be careful with. It is deleted in the `finally` block below.
+  const tempDir = ensureDir(path.join(PROJECT_ROOT, ".runtime", "tmp"));
+  const temp = path.join(tempDir, `dsh-cookies-${process.pid}-${Date.now()}.db`);
   try {
     fs.copyFileSync(file, temp);
   } catch (error) {
