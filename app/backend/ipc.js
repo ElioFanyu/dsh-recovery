@@ -152,6 +152,13 @@ class RecoveryController {
     const diagnosticSummary = diagnostics.readDiagnosticsSummary();
     const restartButtonPatch = restartButton.summarize(selected);
 
+    // Computed before the literal below so `pluginVersions` can be derived from
+    // the profile *this* gather just read. Reading it from `this.state` while the
+    // literal was still being built used the previous gather's rows, so a freshly
+    // upgraded plugin kept its stale verdict for one more render.
+    const pluginUpdater = this.summarizeUpdater(selected, home);
+    const pluginVersions = this.pluginVersionsSummary(pluginUpdater);
+
     this.state = {
       console: {
         version: this.version,
@@ -210,7 +217,7 @@ class RecoveryController {
       // The in-app market cannot update some plugins (notably itself) and its
       // remove path can hang, so the console offers the same operations against
       // the stopped profile. It is read-only unless a channel below is called.
-      pluginUpdater: this.summarizeUpdater(selected, home),
+      pluginUpdater,
       // 收录插件: the entry rules are independent of the DSH install, so this
       // section is pure data about the configured directories plus the last
       // check. `gather()` must not fail because of it.
@@ -227,7 +234,7 @@ class RecoveryController {
       // only the cached answer — `gather` must stay offline-fast.
       selfUpdate: this.selfUpdateSummary(),
       // 插件更新: the last registry scan. Also cached; scanning is a channel.
-      pluginVersions: this.pluginVersionsSummary(),
+      pluginVersions,
       lastAction: this.lastAction,
       busy: this.busy,
     };
@@ -235,14 +242,43 @@ class RecoveryController {
   }
 
   async refresh({ sizes = false } = {}) {
+    // `gather()` re-reads the profile, so `pluginVersionsSummary()` sees the new
+    // installed versions and drops the entries that were just upgraded. The scan
+    // cache itself is *kept*: clearing it here threw away the verdict for every
+    // other plugin too, so upgrading one package made the whole panel forget which
+    // of the others still had updates.
     const state = await this.gather({ sizes });
-    // Anything that re-reads the profile may have changed installed versions, so
-    // the cached registry scan no longer describes what is on disk. Keeping it
-    // made the panel advertise an upgrade that had just been applied — and left
-    // 「一键升级」 counting plugins that were already current.
-    this.lastPluginVersions = undefined;
     if (typeof this.onState === "function") this.onState(state);
     return state;
+  }
+
+  /**
+   * Forget the scan result for packages that were just changed.
+   *
+   * Called after an install/upgrade so the affected rows stop advertising an
+   * upgrade immediately, while every other plugin keeps its verdict. Without an
+   * explicit list the whole cache is dropped — that is the safe answer when the
+   * caller genuinely does not know what changed.
+   */
+  forgetPluginVersions(names) {
+    const cached = this.lastPluginVersions;
+    if (cached === undefined) return;
+    const changed = new Set((names ?? []).map((name) => String(name)));
+    if (changed.size === 0) {
+      this.lastPluginVersions = undefined;
+      return;
+    }
+    const keep = (row) => !changed.has(row.name);
+    const rows = (cached.rows ?? []).filter(keep);
+    const outdated = (cached.outdated ?? []).filter(keep);
+    this.lastPluginVersions = {
+      ...cached,
+      rows,
+      outdated,
+      failed: (cached.failed ?? []).filter(keep),
+      checked: rows.length,
+      hasUpdates: outdated.length > 0,
+    };
   }
 
   // -- helpers -------------------------------------------------------------
@@ -515,7 +551,14 @@ class RecoveryController {
       // The mutator may be async: pnpm runs in a child process so a slow
       // update cannot freeze the window, and that means awaiting here.
       const outcome = await mutator(dir, installDir);
-      return { message: outcome.message ?? `${label} 完成`, updater: outcome, checkpoint: checkpoint.id };
+      return {
+        message: outcome.message ?? `${label} 完成`,
+        updater: outcome,
+        checkpoint: checkpoint.id,
+        // Read by `perform` after the run so only these packages lose their scan
+        // verdict. Naming them is what keeps the other plugins' 「可升级」 marks.
+        changedPackages: typeof options.changedPackages === "function" ? options.changedPackages(outcome) : (options.changedPackages ?? []),
+      };
     }, { sizes: true });
   }
 
@@ -550,7 +593,7 @@ class RecoveryController {
    * call returns the empty shape so the panel renders a "还没检查" state instead
    * of undefined.
    */
-  pluginVersionsSummary() {
+  pluginVersionsSummary(updaterSummary) {
     const cached = this.lastPluginVersions;
     if (cached === undefined) {
       return { registry: undefined, checked: 0, rows: [], outdated: [], failed: [], hasUpdates: false, checkedAt: undefined };
@@ -558,8 +601,10 @@ class RecoveryController {
     // The scan reports the versions it saw when it ran; the profile may have moved
     // on since. Re-deriving `outdated` here means the panel can never advertise an
     // upgrade that has already been applied, even if some path forgot to drop the
-    // cache — which is exactly what happened after 「一键升级」.
-    const installed = new Map((this.state?.pluginUpdater?.rows ?? []).map((row) => [row.name, row.version]));
+    // cache. `updaterSummary` is the one this gather just built; falling back to
+    // `this.state` only matters for callers outside `gather()`.
+    const rows = updaterSummary?.rows ?? this.state?.pluginUpdater?.rows ?? [];
+    const installed = new Map(rows.map((row) => [row.name, row.version]));
     const stillOutdated = (cached.outdated ?? []).filter((row) => {
       const now = installed.get(row.name) ?? row.installed;
       if (now === undefined || row.latest === undefined) return true;
@@ -637,6 +682,10 @@ class RecoveryController {
     try {
       const result = await mutator();
       this.record(true, result?.message ?? `${action} 完成`, result);
+      // Drop the scan verdict for exactly the packages this run touched. Doing it
+      // before `refresh()` matters: the refresh re-reads installed versions and
+      // must already be working from the trimmed cache.
+      if (Array.isArray(result?.changedPackages)) this.forgetPluginVersions(result.changedPackages);
       await this.refresh({ sizes: options.sizes === true });
       return { ok: true, result, state: this.state };
     } catch (error) {
@@ -964,6 +1013,9 @@ class RecoveryController {
         return this.runUpdater("安装插件市场", "安装插件市场", (dir, installDir) =>
           updater.installMarket(dir, { installDir }), {
           needsPnpm: true,
+          // The market renamed itself once (`dshmarket` → `dsh-market`), so the
+          // outcome is the only reliable source; the constants are the fallback.
+          changedPackages: (outcome) => [outcome?.name, ...updater.MARKET_NAMES].filter(Boolean),
           precheck: (dir) => {
             const market = updater.marketState(dir);
             if (market.installed) throw new Error(`${market.name} 已经安装在这个 profile 里；请改用「升级到最新」`);
@@ -982,6 +1034,7 @@ class RecoveryController {
         return this.runUpdater(`升级 ${spec}`, `升级 ${spec}`, (dir, installDir) =>
           updater.update(dir, spec, { installDir }), {
           needsPnpm: true,
+          changedPackages: (outcome) => [outcome?.name ?? updater.registryNameOf(spec)],
           // "Not installed" is a fact about the profile, not about pnpm: say it
           // before resolving a package manager or creating a checkpoint.
           precheck: (dir) => {
@@ -1043,7 +1096,15 @@ class RecoveryController {
           return { ok: true, result: { message: "没有可升级的联网插件", skipped: true }, state: this.state };
         }
         const outcome = await this.runUpdater("一键升级全部插件", "一键升级全部插件", (dir, installDir) =>
-          updater.updateMany(dir, names, { installDir }), { needsPnpm: true });
+          updater.updateMany(dir, names, { installDir }), {
+          needsPnpm: true,
+          // Every package in the batch, including the ones that failed or were
+          // skipped: their verdicts are re-derived from disk anyway, and leaving a
+          // stale one behind is worse than asking the registry again.
+          changedPackages: (result) => [
+            ...new Set((result?.results ?? []).map((entry) => entry.name).filter((name) => typeof name === "string")),
+          ],
+        });
         // The upgrade changed versions, so the previous scan is void; asking the
         // registry again is what lets the panel say 「都是最新版本」 instead of
         // leaving the user to wonder whether the click did anything. Failure

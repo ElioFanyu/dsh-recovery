@@ -1406,12 +1406,103 @@ async function verifyPluginVersionsAndSelfUpdate(controller, fixture, result) {
     String((controller.pluginVersionsSummary().outdated ?? []).length),
   );
   await controller.refresh({ sizes: false });
+  // Upgrading one plugin must not erase the verdicts for all the others.
+  //
+  // The reported bug: updating the market (or any single plugin) made every other
+  // plugin stop showing 「可升级」 until the next scan. `refresh()` dropped the
+  // whole cache, and `gather()` even read the previous gather's rows, so the
+  // information was gone twice over.
+  controller.lastPluginVersions = {
+    registry: "https://registry.example.invalid",
+    checked: 3,
+    rows: [
+      { name: "dsh-market", installed: "1.73.19", latest: "1.73.19", ok: true, outdated: false, same: true },
+      { name: "dsh-rewind-plugin", installed: "0.22.1", latest: "0.22.2", ok: true, outdated: true },
+      { name: "dsh-whale-widget", installed: "0.4.1", latest: "0.4.2", ok: true, outdated: true },
+    ],
+    outdated: [
+      { name: "dsh-rewind-plugin", installed: "0.22.1", latest: "0.22.2" },
+      { name: "dsh-whale-widget", installed: "0.4.1", latest: "0.4.2" },
+    ],
+    failed: [],
+    hasUpdates: true,
+    checkedAt: new Date().toISOString(),
+  };
+  const profileRows = controller.state.pluginUpdater?.rows ?? [];
+  const withVersions = (version, target) => {
+    const rows = profileRows.map((row) =>
+      row.name === "dsh-market" ? { ...row, version: target } : row,
+    );
+    return { ...controller.state.pluginUpdater, rows };
+  };
+  // Pretend the market was reinstalled at its own version: only that row changed.
+  controller.forgetPluginVersions(["dsh-market"]);
+  const afterForget = controller.pluginVersionsSummary(withVersions(null, "1.73.19"));
   result.ok(
-    "插件更新检测: refresh 让缓存失效（升级后不再显示可升级）",
-    controller.pluginVersionsSummary().checkedAt === undefined &&
-      (controller.pluginVersionsSummary().outdated ?? []).length === 0,
-    JSON.stringify({ checkedAt: controller.pluginVersionsSummary().checkedAt, outdated: controller.pluginVersionsSummary().outdated.length }),
+    "插件更新检测: 升级一个插件只清掉它自己的状态",
+    afterForget.checked === 2 &&
+      afterForget.outdated.length === 2 &&
+      afterForget.outdated.every((row) => row.name !== "dsh-market") &&
+      afterForget.rows.every((row) => row.name !== "dsh-market"),
+    JSON.stringify({ checked: afterForget.checked, outdated: afterForget.outdated.map((row) => row.name) }),
   );
+  result.ok(
+    "插件更新检测: 其它插件的更新状态仍然保留",
+    afterForget.outdated.some((row) => row.name === "dsh-rewind-plugin") &&
+      afterForget.outdated.some((row) => row.name === "dsh-whale-widget") &&
+      afterForget.hasUpdates === true,
+    JSON.stringify(afterForget.outdated.map((row) => row.name)),
+  );
+
+  // And a plugin upgraded to its `latest` drops out on its own, by version.
+  controller.lastPluginVersions = {
+    ...controller.lastPluginVersions,
+    rows: [
+      { name: "dsh-rewind-plugin", installed: "0.22.1", latest: "0.22.2", ok: true, outdated: true },
+      { name: "dsh-whale-widget", installed: "0.4.1", latest: "0.4.2", ok: true, outdated: true },
+    ],
+    outdated: [
+      { name: "dsh-rewind-plugin", installed: "0.22.1", latest: "0.22.2" },
+      { name: "dsh-whale-widget", installed: "0.4.1", latest: "0.4.2" },
+    ],
+    checked: 2,
+    hasUpdates: true,
+  };
+  // The fixture's own bundle is the package that "gets upgraded": using a name
+  // that is not installed would leave the scan's `installed` value in place and
+  // the assertion would pass for the wrong reason.
+  const upgradedRows = profileRows.map((row) => (row.name === FIXTURE_BUNDLE ? { ...row, version: "0.22.2" } : row));
+  controller.lastPluginVersions = {
+    ...controller.lastPluginVersions,
+    rows: [
+      { name: FIXTURE_BUNDLE, installed: "0.22.1", latest: "0.22.2", ok: true, outdated: true },
+      { name: "dsh-whale-widget", installed: "0.4.1", latest: "0.4.2", ok: true, outdated: true },
+    ],
+    outdated: [
+      { name: FIXTURE_BUNDLE, installed: "0.22.1", latest: "0.22.2" },
+      { name: "dsh-whale-widget", installed: "0.4.1", latest: "0.4.2" },
+    ],
+    checked: 2,
+    hasUpdates: true,
+  };
+  const afterUpgrade = controller.pluginVersionsSummary({ ...controller.state.pluginUpdater, rows: upgradedRows });
+  result.ok(
+    "插件更新检测: 升级后的包按版本自动退出待升级列表",
+    profileRows.some((row) => row.name === FIXTURE_BUNDLE) &&
+      afterUpgrade.outdated.length === 1 &&
+      afterUpgrade.outdated[0].name === "dsh-whale-widget",
+    JSON.stringify({ fixturePresent: profileRows.some((row) => row.name === FIXTURE_BUNDLE), left: afterUpgrade.outdated.map((row) => row.name) }),
+  );
+  // A full refresh must not wipe the surviving verdict: the one package still
+  // behind keeps showing 「可升级」 until it is upgraded or rescanned.
+  await controller.refresh({ sizes: false });
+  const afterRefresh = controller.pluginVersionsSummary();
+  result.ok(
+    "插件更新检测: refresh 之后未受影响的插件仍显示可升级",
+    afterRefresh.outdated.length === 1 && afterRefresh.outdated[0].name === "dsh-whale-widget",
+    JSON.stringify(afterRefresh.outdated.map((row) => row.name)),
+  );
+  controller.lastPluginVersions = undefined;
 
   // --- registry from .npmrc ------------------------------------------------
   const npmrcDir = path.join(fixture.work, "npmrc-profile");
