@@ -2127,6 +2127,46 @@ async function verifyRestartButton(fixture, result) {
     stateFile,
   );
 
+  // The launch guard must repair the patch even when the app is already running.
+  //
+  // This was the actual failure after an official update: the updater starts the
+  // new build itself, so by the time the user clicks the shortcut the app is up.
+  // The first version of the guard checked "is it running?" first and returned
+  // immediately, so the patch was never reinstalled — the button stayed missing
+  // until someone re-ran apply by hand.
+  const guardPath = path.join(__dirname, "..", "..", "restart-button", "guard.cmd");
+  if (!isFile(guardPath)) {
+    result.fail("重启按钮: 启动守卫存在", guardPath);
+  } else {
+    // Byte-level facts about the .cmd: cmd.exe reads a batch file by byte offset,
+    // so LF line endings corrupt it into fragments like `'em' is not recognized`.
+    const guardRaw = fs.readFileSync(guardPath);
+    const guardText = guardRaw.toString("utf8");
+    // Count line feeds that are NOT preceded by a carriage return. Any of those
+    // makes cmd.exe resume at the wrong byte offset mid-line; the symptom is the
+    // fragments of comment text being run as commands.
+    let bareLf = 0;
+    for (let index = 0; index < guardRaw.length; index += 1) {
+      if (guardRaw[index] === 0x0a && (index === 0 || guardRaw[index - 1] !== 0x0d)) bareLf += 1;
+    }
+    result.ok("重启按钮: 启动守卫全部用 CRLF 换行", bareLf === 0, `裸 LF ${bareLf} 处`);
+    // Ordering is the whole point: the verify/apply block has to come before the
+    // "already running" test, otherwise a running app short-circuits the repair.
+    const verifyAt = guardText.indexOf("apply.cjs\" verify");
+    const runningAt = guardText.indexOf("IMAGENAME eq DeepSeek Harness.exe");
+    result.ok(
+      "重启按钮: 守卫先修补丁再判断是否已运行",
+      verifyAt !== -1 && runningAt !== -1 && verifyAt < runningAt,
+      `verify@${verifyAt} running@${runningAt}`,
+    );
+    result.ok(
+      "重启按钮: 守卫用绝对路径调用 tasklist 与 find",
+      guardText.includes("%SystemRoot%\\System32\\tasklist.exe") &&
+        guardText.includes("%SystemRoot%\\System32\\find.exe"),
+      "绝对路径可避免被其它 shell 的同名命令抢答",
+    );
+  }
+
   // --- same-size, different-build backup ---------------------------------
   //
   // 0.2.2-rc.2 → rc.3 changed one version string and nothing else, so both

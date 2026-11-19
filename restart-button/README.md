@@ -4,7 +4,7 @@
 > 同一份实现既提供**恢复器界面里的「重启按钮」页签**（一键安装 / 校验 / 还原），
 > 也保留下面这套**命令行入口**（DSH 完全起不来、连恢复器都不想开时用）。
 
-给官方 **DeepSeek Harness** 桌面壳（`@deepseek-ai/dsh-desktop` 0.2.2-rc.2）的标题栏菜单栏
+给官方 **DeepSeek Harness** 桌面壳（`@deepseek-ai/dsh-desktop` 0.2.2-rc.5）的标题栏菜单栏
 加一个 **「重启」** 按钮，位置在「应用」「编辑」右侧。
 
 菜单结构变化（只动这两处）：
@@ -30,13 +30,11 @@
 
 ![「重启按钮」页签](../docs/restart-button-tab.png)
 
-**本机当前状态（2026-11-13 复核，DSH 0.2.2-rc.2）**：官方从 rc.1 升到 rc.2 后 `app.asar` 被整体替换
-（208137981 B），补丁随之消失。已按下面「升级流程」重新解包、重建载荷并重装，`status` 报两个条目
-「已安装（= 载荷）」，恢复器页签显示「已安装 2/2 · 头部 integrity 一致 · 有原始备份」。
+**本机当前状态（2026-11-19 复核，DSH 0.2.2-rc.5）**：官方从 rc.3 升到 rc.5 后 `app.asar` 被整体替换
+（209083008 B），补丁随之消失。已重新解包、重建载荷并重装，`status` 报两个条目「已安装（= 载荷）」。
+rc.3 → rc.5 与 rc.2 → rc.3 一样**只改了一行版本字符串**，编辑表无需任何改动。
 
-上游这次改动比 rc.1 那次小：`lib/main.js` 838520 → **848505 B**，`lib/preload-app.cjs` 128716 →
-**140570 B**，编辑表只需补一个候选（见下节）。但**旧载荷与旧备份一律不能再用**——见「升级流程」第 2 步，
-以及后面「应用更新后补丁消失」。
+但**旧载荷与旧备份一律不能再用**——见「升级流程」第 2 步，以及后面「应用更新后补丁消失」。
 
 **方式二：命令行**（本目录）：
 
@@ -109,14 +107,14 @@ node lib\build-payload.cjs --write  :: 生成 payload\lib\{main.js,preload-app.c
 
 - 源码基线：`D:\Workspace\DeepSeek Harness\.dsh-src\lib\{main.js,preload-app.cjs}`（**未打补丁**的
   解包副本，`build-payload.cjs` 的默认 `DSH_PATCH_SRC`，可用同名环境变量覆盖）。
-  当前这份基线是 **0.2.2-rc.2**：`main.js` 848505 B（sha256 `d8a5f9bd…`）、
+  当前这份基线是 **0.2.2-rc.5**：`main.js` 848505 B（sha256 `83741811…`）、
   `preload-app.cjs` 140570 B（sha256 `cca56f6d…`）。官方再更新时按「升级流程」重新解一遍再指过去。
 - 目标长度从 asar 头部实时读取，不写死；长度不符会直接报错中止。
-- 生成的载荷已通过 `node --check`；当前载荷（0.2.2-rc.2）sha256：
-  - `lib/main.js` → `8b5e11ba0d754f4e57096e323410203b91f6aef74666f9d7d176ee2ca11c66d9`
+- 生成的载荷已通过 `node --check`；当前载荷（0.2.2-rc.5）sha256：
+  - `lib/main.js` → `6d2c77cb33991602…`（每次重建都会变，以 `payload/build.json` 为准）
   - `lib/preload-app.cjs` → `56e0dd4deb0cada1368307737be2c5254f9cd4e7d646f79952877be3ba2d2c01`
 
-### 上游改动对补丁的影响（0.2.2-rc.2）
+### 上游改动对补丁的影响（0.2.2-rc.2 起）
 
 升级到 0.2.2-rc.2 后 `build-payload.cjs` 的编辑表**有一处必须跟着改**，否则重建会直接报
 「匹配 0 次」中止：
@@ -161,6 +159,37 @@ node restart-button\restore-shortcut.cjs   :: 想还原成直接启动应用时�
 
 > 这个守卫是**本机**的一部分，不在版本库里（`shortcut-original.json` 含绝对路径，已 gitignore）。
 > 换机器或重装系统后需要重新指向一次，见 `guard.cmd` 顶部注释。
+
+### 守卫曾经没生效：应用在运行时它直接放行了（v1.10.7 修复）
+
+第一次装守卫后，DSH 又更新了一次，按钮依旧消失，而 `%TEMP%\dsh-restart-guard.log`
+**根本不存在**——说明守卫压根没跑修补丁那一段。
+
+原因是顺序写反了。旧版第一条判断是「应用在不在运行」：
+
+```bat
+tasklist ... | find "DeepSeek Harness.exe"
+if not errorlevel 1 goto launch      / rem 在运行 → 直接放行，跳过补丁检查
+```
+
+而**官方更新器会把新版本自己拉起来**。所以用户下次点快捷方式时，应用早就在运行了，
+守卫看到「已在运行」就跳过了整个修补流程。补丁永远修不上。
+
+现在改成：**先检查并修补补丁，再决定要不要启动**。运行状态只影响最后那一步。
+
+```
+verify 通过        → 不写任何字节
+verify 不通过      → apply 重装
+然后：已在运行     → 提示「补丁已修好，重启后菜单生效」，不启动第二个实例
+      未运行       → 正常启动
+```
+
+三条不变量，`--verify` 里各有断言：
+
+1. `apply.cjs verify` 的调用位置必须**早于** `IMAGENAME eq DeepSeek Harness.exe` 的检测；
+2. `.cmd` 必须**全部是 CRLF**——`cmd.exe` 按字节偏移读批处理文件，混进裸 LF 会把注释
+   切成碎片当成命令执行（症状是 `'em' is not recognized as an internal or external command`）；
+3. `tasklist` 与 `find` 用**绝对路径**调用，避免被同时装了 MSYS/Git-Bash 的机器上的同名命令抢答。
 
 ### 同一版本换行号：长度相同不等于同一个构建（v1.10.4 修复）
 
