@@ -9,7 +9,7 @@ rem ============================================================
 if not defined DSH_DIR set "DSH_DIR=D:\Dev Tools\DeepSeek Harness"
 if not defined DSH_ASAR set "DSH_ASAR=%DSH_DIR%\resources\app.asar"
 if not defined DSH_EXE  set "DSH_EXE=%DSH_DIR%\DeepSeek Harness.exe"
-if not defined DSH_RECOVERY set "DSH_RECOVERY=D:\Workspace\DeepSeek Harness\dsh-recovery\.runtime\dsh-recovery.exe"
+if not defined DSH_RECOVERY set "DSH_RECOVERY=D:\Workspace\workshop\dsh-recovery\.runtime\dsh-recovery.exe"
 if not defined DSH_NODE call :dsh_find_node
 exit /b 0
 

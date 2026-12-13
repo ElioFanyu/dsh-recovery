@@ -288,6 +288,38 @@ async function runUiCheck({ shot }) {
         issues.push(`插件管理：${group} 里启用的插件排在了已禁用之后（首个禁用在第 ${info.firstOff + 1} 行，最后启用在第 ${info.lastOn + 1} 行）`);
       }
     }
+
+    // 版本兼容: a refused plugin is the only row that may carry a warning line,
+    // and the headline must count exactly those rows. Read from the DOM rather
+    // than from the state, so a `warn` that never reaches the row shows up as a
+    // mismatch instead of a silent no-op.
+    const compatibilityView = await win.webContents.executeJavaScript(
+      `(() => {
+        const p = document.querySelector('.panel[data-panel="plugins"]');
+        if (p === null) return null;
+        const rows = [...p.querySelectorAll('.row')].map((row) => ({
+          name: row.querySelector('.row__name')?.textContent ?? '',
+          warn: row.querySelector('.row__warn')?.textContent ?? '',
+          chips: [...row.querySelectorAll('.chip')].map((chip) => chip.textContent ?? ''),
+        }));
+        return { rows, bar: p.querySelector('.pbar__label')?.textContent ?? '', text: p.innerText };
+      })()`,
+    );
+    if (compatibilityView === null) issues.push("插件管理：无法读取兼容性标记");
+    else {
+      const warned = compatibilityView.rows.filter((row) => row.warn !== "");
+      const badged = compatibilityView.rows.filter((row) => row.chips.some((chip) => chip.startsWith("不兼容")));
+      const withoutChip = warned.filter((row) => !row.chips.some((chip) => chip.startsWith("不兼容")));
+      const withoutLine = badged.filter((row) => row.warn === "");
+      if (withoutChip.length > 0) issues.push(`插件管理：这些行有不兼容原因却没有标记：${withoutChip.map((row) => row.name).join(", ")}`);
+      if (withoutLine.length > 0) issues.push(`插件管理：这些行标了不兼容却没有原因：${withoutLine.map((row) => row.name).join(", ")}`);
+      const headline = /(\d+)\s*个不兼容/u.exec(compatibilityView.bar);
+      const claimed = headline === null ? 0 : Number(headline[1]);
+      if (claimed !== badged.length) {
+        issues.push(`插件管理：汇总行说 ${claimed} 个不兼容，插件行实际标了 ${badged.length} 个`);
+      }
+      if (/undefined/u.test(compatibilityView.text)) issues.push("插件管理：兼容性标记出现了 undefined 文字");
+    }
   }
   const footerText = await win.webContents.executeJavaScript("document.getElementById('footer-actions')?.innerText ?? ''");
   if (/undefined/u.test(footerText)) issues.push(`页脚出现了 undefined 文字：${footerText.trim()}`);
@@ -576,7 +608,18 @@ async function runUiCheck({ shot }) {
       // an inline 「x.y.z → a.b.c」 in a row, or a badge saying a row can upgrade.
       // Requiring one of them is what separates "the scan ran and rendered" from
       // "nothing happened because the click never reached the backend".
-      const compared = afterScan.inlineJumps > 0 || afterScan.upgradeBadges > 0 || /已检查\s*\d+\s*个联网插件/u.test(afterScan.text);
+      //
+      // When every plugin is already current there is no arrow to show, and the
+      // scan's own answer lands in a toast ("已检查 22 个联网插件，都是最新版本").
+      // That toast is equally positive evidence, and without accepting it this
+      // check failed on a fully up-to-date machine — a false alarm about a
+      // working scan.
+      const scannedAnswer = (afterScan.toasts ?? []).some((text) => /已检查\s*\d+\s*个联网插件/u.test(text));
+      const compared =
+        afterScan.inlineJumps > 0 ||
+        afterScan.upgradeBadges > 0 ||
+        scannedAnswer ||
+        /已检查\s*\d+\s*个联网插件/u.test(afterScan.text);
       if (!compared) {
         issues.push(
           `点击「检测更新」后插件行里没有出现版本箭头或「可升级」标记（面板文字：${afterScan.text.slice(0, 200).replace(/\s+/gu, " ")}）`,

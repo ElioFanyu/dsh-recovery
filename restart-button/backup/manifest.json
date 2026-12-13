@@ -2,21 +2,21 @@
   "entries": {
     "lib/main.js": {
       "backupFile": "backup\\lib__main.js.orig",
-      "size": 848505,
-      "sha256": "837418111658dcc404ab991957dc3143af4c25dacf2781362a8785ee368fbb25",
-      "headerHash": "837418111658dcc404ab991957dc3143af4c25dacf2781362a8785ee368fbb25",
-      "buildId": "0.2.2-rc.5+3f85d888b129",
-      "version": "0.2.2-rc.5",
-      "backedUpAt": "2026-11-19T06:09:23.913Z"
+      "size": 1042548,
+      "sha256": "784a8a42fb5e281a43d557e720c57f802e6fb7f0d2f15260563ab4fb14427782",
+      "headerHash": "784a8a42fb5e281a43d557e720c57f802e6fb7f0d2f15260563ab4fb14427782",
+      "buildId": "0.3.0-rc.1+644b8bfaad07",
+      "version": "0.3.0-rc.1",
+      "backedUpAt": "2026-12-13T03:47:48.274Z"
     },
     "lib/preload-app.cjs": {
       "backupFile": "backup\\lib__preload-app.cjs.orig",
-      "size": 140570,
-      "sha256": "cca56f6da8272f4b78b708a285816fcfd567e701f1248eab777d3943c50e233e",
-      "headerHash": "cca56f6da8272f4b78b708a285816fcfd567e701f1248eab777d3943c50e233e",
-      "buildId": "0.2.2-rc.5+3f85d888b129",
-      "version": "0.2.2-rc.5",
-      "backedUpAt": "2026-11-19T06:09:23.945Z"
+      "size": 145801,
+      "sha256": "2e6c749ec60ff7109dcd344f673d29457d57fb83acfa4a7ded94bb68e775b358",
+      "headerHash": "2e6c749ec60ff7109dcd344f673d29457d57fb83acfa4a7ded94bb68e775b358",
+      "buildId": "0.3.0-rc.1+644b8bfaad07",
+      "version": "0.3.0-rc.1",
+      "backedUpAt": "2026-12-13T03:47:48.314Z"
     }
   },
   "revertedAt": "2026-11-19T06:10:18.983Z"

@@ -6,6 +6,12 @@
 // Every edit below is therefore paired with a documentation trim, and the build
 // reports the remaining bytes it still has to absorb (a marked padding comment).
 //
+// The baseline is the **archive itself**: after an application update the asar
+// holds the official, unpatched entries, so reading them back means "适配当前
+// DSH 版本" is one command and there is no extracted source copy to keep in
+// sync. `DSH_PATCH_SRC=<dir>` still points the build at hand-edited copies of
+// the two files when upstream changes need to be studied outside the archive.
+//
 // Usage:
 //   node lib/build-payload.cjs                 # report deltas only
 //   node lib/build-payload.cjs --write         # write payload/lib/*
@@ -15,62 +21,45 @@ const path = require("node:path");
 const { readHeader, entryAt, readEntry, sha256 } = require("./asar.cjs");
 
 const PROJECT = path.resolve(__dirname, "..");
-const SRC = process.env.DSH_PATCH_SRC ?? path.resolve(PROJECT, "..", "..", ".dsh-src", "lib");
 const ASAR = process.env.DSH_PATCH_ASAR ?? "D:\\Dev Tools\\DeepSeek Harness\\resources\\app.asar";
+const SRC = process.env.DSH_PATCH_SRC;
 const OUT = path.join(PROJECT, "payload", "lib");
 const WRITE = process.argv.includes("--write");
 const MAX_PAD = 400;
 
 // The recovery console the third menu item starts. Backslashes are literal here:
-// the string below is JavaScript source, so each one is doubled.
-const CONSOLE_EXE = '"D:\\\\Workspace\\\\DeepSeek Harness\\\\dsh-recovery\\\\.runtime\\\\dsh-recovery.exe"';
+// the string below is JavaScript source, so each one is doubled. It is derived
+// from this checkout's own location, so moving the repository cannot leave the
+// installed menu pointing at a console that no longer exists.
+const CONSOLE_EXE = JSON.stringify(path.resolve(PROJECT, "..", ".runtime", "dsh-recovery.exe"));
 
 const lines = (...rows) => rows.join("\n");
 
 const MAIN_INSERT = lines(
-  "\t// The restart menu owns the reload/restart entries; DSH_RECOVERY_CONSOLE overrides the console location.",
+  "\t// Restart menu entries; DSH_RECOVERY_CONSOLE overrides where the console is launched from.",
   `\tconst RECOVERY_CONSOLE = process.env.DSH_RECOVERY_CONSOLE ?? ${CONSOLE_EXE};`,
   "\tconst launchRecoveryConsole = () => new Promise((resolve) => {",
   "\t\tconst env = { ...process.env };",
   "\t\tdelete env.ELECTRON_RUN_AS_NODE;",
-  "\t\tconst child = spawn(RECOVERY_CONSOLE, [], {",
-  "\t\t\tdetached: true,",
-  "\t\t\tstdio: \"ignore\",",
-  "\t\t\tenv",
-  "\t\t});",
-  "\t\tchild.once(\"error\", (error) => {",
-  "\t\t\tconsole.error(\"recovery console\", error);",
-  "\t\t\tresolve(false);",
-  "\t\t});",
-  "\t\tchild.once(\"spawn\", () => {",
-  "\t\t\tchild.unref();",
-  "\t\t\tresolve(true);",
-  "\t\t});",
+  "\t\tconst child = spawn(RECOVERY_CONSOLE, [], { detached: true, stdio: \"ignore\", env });",
+  "\t\tchild.once(\"error\", (error) => { console.error(\"recovery console\", error); resolve(false); });",
+  "\t\tchild.once(\"spawn\", () => { child.unref(); resolve(true); });",
   "\t});",
   "\tconst restartItems = () => [",
-  "\t\t{",
-  "\t\t\tlabel: currentDesktopLocale().messages.reloadPageMenu,",
-  "\t\t\trole: \"reload\"",
-  "\t\t},",
-  "\t\t{",
-  "\t\t\tlabel: currentDesktopLocale().messages.restartAppHostMenu,",
-  "\t\t\tclick: () => {",
-  "\t\t\t\tif (quitting) return;",
-  "\t\t\t\tapp.relaunch();",
-  "\t\t\t\tquitWithoutConfirmation();",
+  "\t\t{ label: currentDesktopLocale().messages.reloadPageMenu, role: \"reload\" },",
+  "\t\t{ label: currentDesktopLocale().messages.restartAppHostMenu, click: () => {",
+  "\t\t\tif (quitting) return;",
+  "\t\t\tapp.relaunch();",
+  "\t\t\tquitWithoutConfirmation();",
+  "\t\t} },",
+  "\t\t{ label: currentDesktopLocale().messages.restartRecoveryMenu, click: async () => {",
+  "\t\t\tif (quitting) return;",
+  "\t\t\tif (!await launchRecoveryConsole()) {",
+  "\t\t\t\tdialog.showErrorBox(currentDesktopLocale().messages.restartRecoveryMenu, RECOVERY_CONSOLE);",
+  "\t\t\t\treturn;",
   "\t\t\t}",
-  "\t\t},",
-  "\t\t{",
-  "\t\t\tlabel: currentDesktopLocale().messages.restartRecoveryMenu,",
-  "\t\t\tclick: async () => {",
-  "\t\t\t\tif (quitting) return;",
-  "\t\t\t\tif (!await launchRecoveryConsole()) {",
-  "\t\t\t\t\tdialog.showErrorBox(currentDesktopLocale().messages.restartRecoveryMenu, RECOVERY_CONSOLE);",
-  "\t\t\t\t\treturn;",
-  "\t\t\t\t}",
-  "\t\t\t\tquitWithoutConfirmation();",
-  "\t\t\t}",
-  "\t\t}",
+  "\t\t\tquitWithoutConfirmation();",
+  "\t\t} },",
   "\t];",
   `\t// dsh-restart-button-patch:__PAD__ (bytes added to keep this file at its original length; see README.md)`,
   ""
@@ -78,9 +67,9 @@ const MAIN_INSERT = lines(
 
 // The reload/restart entries no longer belong to the Application menu.
 //
-// Two spellings exist upstream: 0.2.1 writes the separators on their own lines,
-// 0.2.2 inlines the braces (`? [{`). Both are accepted and the first one that
-// matches is removed, so the same build handles either source layout.
+// Upstream has shipped this block in several spellings (separators on their own
+// lines, inlined braces, one object per line). Every known one is listed and the
+// first that matches is removed, so one build handles each of them.
 const MAIN_DEV_BLOCK_OLD = lines(
   "\t\t...development ? [",
   "\t\t\t{ type: \"separator\" },",
@@ -117,6 +106,8 @@ const MAIN_DEV_BLOCK_NEW = lines(
 
 const MAIN_DEV_BLOCK = [MAIN_DEV_BLOCK_NEW, MAIN_DEV_BLOCK_OLD];
 
+// The restart menu button label reuses the existing 「重启」 string so no new
+// translation has to be added to the preload bundle.
 const edits = [
   {
     file: "main.js",
@@ -182,57 +173,42 @@ const edits = [
   },
   {
     file: "main.js",
-    name: "精简 Host 子进程构造函数文档注释（等长代价）",
-    from: [
-      // 0.2.2 added the `onPluginOperation` parameter and rewrote `primaryRuntime`;
-      // the newest spelling is listed first only for readability — order does not
-      // matter, exactly one of them can match a given source.
-      lines(
-        "\t* @param node - Absolute Electron executable in Node mode.",
-        "\t* @param runtimeDir - Immutable packages carried by the current application.",
-        "\t* @param projectDir - Desktop plugin profile and child working directory.",
-        "\t* @param inspectPort - Optional loopback inspector port for workspace development.",
-        "\t* @param environment - Environment inherited by the Host and its plugin subprocesses.",
-        "\t* @param onFailure - Receives the first unexpected child failure, including after readiness.",
-        "\t* @param primaryRuntime - Optional bundled dependency payload; the Host exposes it to its profile as `DSH_PRIMARY_RUNTIME`.",
-        "\t* @param packageManager - Bundled pnpm entry and Node launcher directory, scoped to package operations.",
-        "\t* @param onPlatformSession - Private credential updates for embedded Platform views.",
-        "\t* @param onPluginOperation - Optional diagnostic sink; malformed records are ignored without failing the Host.",
-        "\t*/",
-        ""
-      ),
-      lines(
-        "\t* @param node - Absolute Electron executable in Node mode.",
-        "\t* @param runtimeDir - Immutable packages carried by the current application.",
-        "\t* @param projectDir - Desktop plugin profile and child working directory.",
-        "\t* @param inspectPort - Optional loopback inspector port for workspace development.",
-        "\t* @param environment - Environment inherited by the Host and its plugin subprocesses.",
-        "\t* @param onFailure - Receives the first unexpected child failure, including after readiness.",
-        "\t* @param primaryRuntime - Optional bundled dependency payload; when supplied, missing sibling",
-        "\t*   `office-skills` resources fail Host startup.",
-        "\t* @param packageManager - Bundled pnpm entry and Node launcher directory, scoped to package operations.",
-        "\t* @param onPlatformSession - Private credential updates for embedded Platform views.",
-        "\t* @param onPluginOperation - Optional diagnostic sink; malformed records are ignored without failing the Host.",
-        "\t*/",
-        ""
-      ),
-      lines(
-        "\t* @param node - Absolute Electron executable in Node mode.",
-        "\t* @param runtimeDir - Immutable packages carried by the current application.",
-        "\t* @param projectDir - Desktop plugin profile and child working directory.",
-        "\t* @param inspectPort - Optional loopback inspector port for workspace development.",
-        "\t* @param environment - Environment inherited by the Host and its plugin subprocesses.",
-        "\t* @param onFailure - Receives the first unexpected child failure, including after readiness.",
-        "\t* @param primaryRuntime - Optional bundled dependency payload; when supplied, missing sibling",
-        "\t*   `office-skills` resources fail Host startup.",
-        "\t* @param packageManager - Bundled pnpm entry and Node launcher directory, scoped to package operations.",
-        "\t* @param onPlatformSession - Private credential updates for embedded Platform views.",
-        "\t*/",
-        ""
-      )
-    ],
+    name: "精简 DesktopHostProcess 构造函数文档注释（等长代价）",
+    from: lines(
+      "\t/**",
+      "\t* @param node - Absolute Electron executable in Node mode.",
+      "\t* @param runtimeDir - Immutable packages carried by the current application.",
+      "\t* @param projectDir - Desktop plugin profile and child working directory.",
+      "\t* @param options - Launch configuration and listeners for this child.",
+      "\t*/",
+      ""
+    ),
     to: lines(
-      "\t* Host child parameters are documented on the assignments below.",
+      "\t/** Launch configuration and listeners are read from the `options` bag. */",
+      ""
+    )
+  },
+  {
+    file: "main.js",
+    name: "精简共享纹理适配器探测文档注释（等长代价）",
+    from: lines(
+      "\t/**",
+      "\t* Identify the adapter of Chromium's Windows compositor from one texture it exports, without involving the Host or",
+      "\t* the ingress connection. The answer is kept until the GPU process generation changes; queries while a probe runs",
+      "\t* share it, and a probe that finds no adapter or fails is not kept, so the next query probes again.",
+      "\t* @param timeoutMs - Deadline for graphics initialization and the texture export of a new probe.",
+      "\t* @returns The adapter's LUID text from {@link SharedTextureIngressBindings.adapterLuid}, or null outside Windows,",
+      "\t*   without a Direct3D 11 compositor texture, when DXGI cannot read the adapter, or when a cleanup cancelled the",
+      "\t*   probe; rejects when textures are unsupported.",
+      "\t*/",
+      ""
+    ),
+    to: lines(
+      "\t/**",
+      "\t* Identify the adapter of Chromium's Windows compositor from one exported texture, caching the answer per GPU",
+      "\t* process generation.",
+      "\t* @param timeoutMs - Deadline for graphics init and export.",
+      "\t* @returns The adapter LUID text, or null.",
       "\t*/",
       ""
     )
@@ -312,16 +288,37 @@ const apply = (text, edit) => {
   return text.replace(from, replacement);
 };
 
+/**
+ * The two baseline files plus the archive's identity.
+ *
+ * With `DSH_PATCH_SRC` unset the archive is its own baseline: after an update it
+ * holds the official entries, and reading them back keeps the build honest about
+ * which release it targets. A hand-edited source directory can be supplied
+ * instead, which is what makes it possible to study an upstream change without
+ * touching the installed application.
+ */
+const readBaseline = (fd, header) => {
+  const targets = {
+    "main.js": entryAt(header.json, "lib/main.js").size,
+    "preload-app.cjs": entryAt(header.json, "lib/preload-app.cjs").size
+  };
+  const files = {};
+  for (const file of ["main.js", "preload-app.cjs"]) {
+    files[file] = SRC === undefined
+      ? readEntry(fd, header, `lib/${file}`).buf.toString("utf8")
+      : fs.readFileSync(path.join(SRC, file), "utf8");
+  }
+  const manifest = JSON.parse(readEntry(fd, header, "package.json").buf.toString("utf8"));
+  return { targets, files, version: manifest.version, commit: typeof manifest.dshBuildCommit === "string" ? manifest.dshBuildCommit : undefined };
+};
+
 const main = () => {
   const fd = fs.openSync(ASAR, "r");
-  let sizes;
+  let baseline;
   let current;
   try {
     const header = readHeader(fd);
-    sizes = {
-      "main.js": entryAt(header.json, "lib/main.js").size,
-      "preload-app.cjs": entryAt(header.json, "lib/preload-app.cjs").size
-    };
+    baseline = readBaseline(fd, header);
     current = {
       "main.js": sha256(readEntry(fd, header, "lib/main.js").buf),
       "preload-app.cjs": sha256(readEntry(fd, header, "lib/preload-app.cjs").buf)
@@ -330,14 +327,23 @@ const main = () => {
     fs.closeSync(fd);
   }
   process.stdout.write(`asar      ${ASAR}\n`);
-  process.stdout.write(`源码      ${SRC}\n`);
-  process.stdout.write(`目标长度  main.js ${sizes["main.js"]}  preload-app.cjs ${sizes["preload-app.cjs"]}\n`);
+  process.stdout.write(`应用构建  ${baseline.version ?? "(未知)"}${baseline.commit === undefined ? "" : `+${baseline.commit.slice(0, 12)}`}\n`);
+  process.stdout.write(`源码      ${SRC ?? "（归档内的官方条目）"}\n`);
+  process.stdout.write(`目标长度  main.js ${baseline.targets["main.js"]}  preload-app.cjs ${baseline.targets["preload-app.cjs"]}\n`);
   process.stdout.write(`当前散列  main.js ${current["main.js"].slice(0, 16)}  preload-app.cjs ${current["preload-app.cjs"].slice(0, 16)}\n\n`);
 
   const report = [];
   for (const file of ["main.js", "preload-app.cjs"]) {
-    const source = fs.readFileSync(path.join(SRC, file), "utf8");
-    process.stdout.write(`${file}  原始 ${byteLength(source)} 字节  sha256 ${sha256(Buffer.from(source)).slice(0, 16)}\n`);
+    const source = baseline.files[file];
+    const sourceHash = sha256(Buffer.from(source));
+    process.stdout.write(`${file}  原始 ${byteLength(source)} 字节  sha256 ${sourceHash.slice(0, 16)}\n`);
+    // When the archive is the baseline, an entry that already equals the payload
+    // means the patch is installed: rebuilding from it would derive the patch
+    // from itself. That only makes sense after an update replaced the archive.
+    const payloadFile = path.join(OUT, file);
+    if (SRC === undefined && fs.existsSync(payloadFile) && sha256(fs.readFileSync(payloadFile)) === sourceHash) {
+      throw new Error(`${file}: 归档里已经是载荷内容（补丁已安装）——只有官方更新整包替换过 app.asar 之后才需要重建载荷`);
+    }
     let text = source;
     for (const edit of edits.filter((entry) => entry.file === file)) {
       const before = byteLength(text);
@@ -345,7 +351,7 @@ const main = () => {
       const delta = byteLength(text) - before;
       process.stdout.write(`  ${delta >= 0 ? "+" : ""}${String(delta).padStart(6)}  ${edit.name}\n`);
     }
-    const target = sizes[file];
+    const target = baseline.targets[file];
     const gap = target - byteLength(text);
     process.stdout.write(`  小计 ${byteLength(text)} 字节；距目标 ${gap} 字节（正数=由填充注释补齐，负数=还要再精简 ${-gap} 字节注释）\n`);
     if (gap < 0) throw new Error(`${file}: 仍多出 ${-gap} 字节，需要再精简注释`);
@@ -367,7 +373,8 @@ const main = () => {
   if (WRITE) fs.writeFileSync(path.join(PROJECT, "payload", "build.json"), `${JSON.stringify({
     builtAt: new Date().toISOString(),
     asar: ASAR,
-    source: SRC,
+    source: SRC ?? "asar",
+    build: baseline.commit === undefined ? baseline.version : `${baseline.version}+${baseline.commit.slice(0, 12)}`,
     targets: report
   }, null, 2)}\n`, "utf8");
   process.stdout.write(WRITE ? "payload 已生成\n" : "仅报告（加 --write 生成 payload）\n");

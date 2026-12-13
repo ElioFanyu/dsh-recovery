@@ -28,6 +28,7 @@ const DESKTOP_IPC = {
 	localeChanged: "dsh-desktop:locale-changed",
 	updatesChannelGet: "dsh-desktop:updates-channel-get",
 	updatesChannelSet: "dsh-desktop:updates-channel-set",
+	updatesChannelUnlock: "dsh-desktop:updates-channel-unlock",
 	updatesChannelChanged: "dsh-desktop:updates-channel-changed",
 	updatesStatus: "dsh-desktop:updates-status",
 	updatesOpen: "dsh-desktop:updates-open",
@@ -35,7 +36,10 @@ const DESKTOP_IPC = {
 	nativeThemeSet: "dsh-desktop:native-theme-set",
 	windowFullscreen: "dsh-desktop:window-fullscreen",
 	windowsAppearance: "dsh-desktop:windows-appearance",
-	windowsMenu: "dsh-desktop:windows-menu"
+	windowsMenu: "dsh-desktop:windows-menu",
+	sharedTexture: "dsh-desktop:shared-texture",
+	sharedTextureImported: "dsh-desktop:shared-texture-imported",
+	sharedTextureReleased: "dsh-desktop:shared-texture-released"
 };
 //#endregion
 //#region lib/types/platform-ipc.js
@@ -136,6 +140,7 @@ const en = {
 	fileMenu: "File",
 	closePage: "Close Page or Window",
 	aboutMenu: "About DeepSeek Harness",
+	settingsMenu: "Settings…",
 	aboutProduct: "DeepSeek Harness",
 	aboutVersion: "Version V{version}",
 	hideApplication: "Hide DeepSeek Harness",
@@ -329,6 +334,7 @@ const dictionaries = {
 		fileMenu: "文件",
 		closePage: "关闭页面或窗口",
 		aboutMenu: "关于 DeepSeek Harness",
+		settingsMenu: "设置…",
 		aboutProduct: "DeepSeek Harness",
 		aboutVersion: "版本 V{version}",
 		hideApplication: "隐藏 DeepSeek Harness",
@@ -520,6 +526,7 @@ const dictionaries = {
 		fileMenu: "ファイル",
 		closePage: "ページまたはウィンドウを閉じる",
 		aboutMenu: "DeepSeek Harness について",
+		settingsMenu: "設定…",
 		aboutProduct: "DeepSeek Harness",
 		aboutVersion: "バージョン V{version}",
 		hideApplication: "DeepSeek Harness を隠す",
@@ -711,6 +718,7 @@ const dictionaries = {
 		fileMenu: "Archivo",
 		closePage: "Cerrar página o ventana",
 		aboutMenu: "Acerca de DeepSeek Harness",
+		settingsMenu: "Configuración…",
 		aboutProduct: "DeepSeek Harness",
 		aboutVersion: "Versión V{version}",
 		hideApplication: "Ocultar DeepSeek Harness",
@@ -902,6 +910,7 @@ const dictionaries = {
 		fileMenu: "Fichier",
 		closePage: "Fermer la page ou la fenêtre",
 		aboutMenu: "À propos de DeepSeek Harness",
+		settingsMenu: "Paramètres…",
 		aboutProduct: "DeepSeek Harness",
 		aboutVersion: "VersionV{version}",
 		hideApplication: "Masquer DeepSeek Harness",
@@ -1093,6 +1102,7 @@ const dictionaries = {
 		fileMenu: "Datei",
 		closePage: "Seite oder Fenster schließen",
 		aboutMenu: "Über DeepSeek Harness",
+		settingsMenu: "Einstellungen…",
 		aboutProduct: "DeepSeek Harness",
 		aboutVersion: "Version V{version}",
 		hideApplication: "DeepSeek Harness ausblenden",
@@ -1284,6 +1294,7 @@ const dictionaries = {
 		fileMenu: "Файл",
 		closePage: "Закрыть страницу или окно",
 		aboutMenu: "О DeepSeek Harness",
+		settingsMenu: "Настройки…",
 		aboutProduct: "DeepSeek Harness",
 		aboutVersion: "Версия V{version}",
 		hideApplication: "Скрыть DeepSeek Harness",
@@ -1475,6 +1486,7 @@ const dictionaries = {
 		fileMenu: "Arquivo",
 		closePage: "Fechar página ou janela",
 		aboutMenu: "Sobre DeepSeek Harness",
+		settingsMenu: "Configurações…",
 		aboutProduct: "DeepSeek Harness",
 		aboutVersion: "Versão V{version}",
 		hideApplication: "Ocultar DeepSeek Harness",
@@ -1663,6 +1675,7 @@ function installWindowsMenu() {
     :host { position: fixed; top: 0; left: var(--dsh-windows-menu-start, 48px); z-index: 1100;
       height: var(--dsh-windows-titlebar-height); display: flex; align-items: center;
       font-family: var(--dsw-font-family); -webkit-app-region: no-drag; }
+    :host-context(html[data-fullscreen]) { display: none; }
     [role=menubar] { display: flex; gap: 2px; }
     button { height: 28px; padding: 0 10px; border: 0; border-radius: 6px;
       background: transparent; color: var(--dsw-alias-label-secondary);
@@ -1989,6 +2002,143 @@ function createDesktopBrowserBridge() {
 	};
 }
 //#endregion
+//#region lib/types/shared-texture/preload.js
+/** Product-document half of `dshDesktop.textures`: imports Main's texture transfers and reports their lifetime to Main. */
+function isRecord(value) {
+	return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+function isNumber(value) {
+	return typeof value === "number";
+}
+function parseTransferData(value) {
+	if (!isRecord(value) || !isRecord(value.codedSize) || !isRecord(value.visibleRect)) return void 0;
+	const { transfer, syncToken, pixelFormat, timestamp } = value;
+	const { width, height } = value.codedSize;
+	const { x, y, width: visibleWidth, height: visibleHeight } = value.visibleRect;
+	if (typeof transfer !== "string" || typeof syncToken !== "string" || typeof pixelFormat !== "string" || !isNumber(timestamp) || !isNumber(width) || !isNumber(height) || !isNumber(x) || !isNumber(y) || !isNumber(visibleWidth) || !isNumber(visibleHeight)) return;
+	return {
+		transfer,
+		syncToken,
+		pixelFormat,
+		timestamp,
+		codedSize: {
+			width,
+			height
+		},
+		visibleRect: {
+			x,
+			y,
+			width: visibleWidth,
+			height: visibleHeight
+		}
+	};
+}
+/** Main is the only sender on the channel; a transfer without an identifier cannot be answered. */
+function parseTransfer(value) {
+	if (!isRecord(value) || typeof value.id !== "number") return void 0;
+	const transfer = parseTransferData(value.transfer);
+	const { metadata } = value;
+	return {
+		id: value.id,
+		message: transfer === void 0 || typeof metadata !== "string" ? void 0 : {
+			id: value.id,
+			transfer,
+			metadata
+		}
+	};
+}
+/** The Host serializes metadata with `JSON.stringify`, and Main forwards the text; an empty text carries no metadata. */
+function parseMetadata(text) {
+	if (text === "") return { value: null };
+	try {
+		return { value: JSON.parse(text) };
+	} catch (_invalidJson) {
+		return;
+	}
+}
+/**
+* Receive Main's texture transfers and return the operations exposed as `dshDesktop.textures`. Only the application
+* preload calls this. For each texture the document reports its import result to Main at once, and its release only
+* after the consumer released the lease and the GPU work that used the texture completed. A transfer whose metadata is
+* not JSON, or that arrives while no consumer is registered, is refused before import, so Main releases it at once.
+* @param ipc - The application preload's `ipcRenderer`.
+* @returns Texture consumption; native handles stay in Electron.
+*/
+function createSharedTextureClientExport(ipc) {
+	let listener;
+	const report = (id, result) => {
+		ipc.send(DESKTOP_IPC.sharedTextureImported, id, result);
+	};
+	ipc.on(DESKTOP_IPC.sharedTexture, (_event, value) => {
+		const parsed = parseTransfer(value);
+		if (parsed === void 0) {
+			console.error("Desktop shared texture: ignored a transfer without an identifier");
+			return;
+		}
+		const { id, message } = parsed;
+		if (message === void 0) {
+			report(id, { error: "Invalid shared-texture transfer" });
+			return;
+		}
+		const metadata = parseMetadata(message.metadata);
+		if (metadata === void 0) {
+			report(id, { error: "Shared-texture metadata is not valid JSON" });
+			return;
+		}
+		const consumer = listener;
+		if (consumer === void 0) {
+			report(id, { error: "Shared textures have no consumer" });
+			return;
+		}
+		let imported;
+		try {
+			imported = electron.sharedTexture.subtle.finishTransferSharedTexture(message.transfer);
+			report(id, imported.getFrameCreationSyncToken());
+		} catch (error) {
+			const message = error instanceof Error ? error.message : String(error);
+			if (imported === void 0) report(id, { error: message });
+			else try {
+				report(id, {
+					error: message,
+					invalidated: true
+				});
+			} finally {
+				imported.release();
+			}
+			return;
+		}
+		const texture = imported;
+		let frame;
+		let released = false;
+		const release = () => {
+			if (released) return;
+			released = true;
+			frame?.close();
+			texture.release(() => {
+				ipc.send(DESKTOP_IPC.sharedTextureReleased, id);
+			});
+		};
+		try {
+			frame = texture.getVideoFrame();
+			consumer({
+				metadata: metadata.value,
+				frame,
+				release
+			});
+		} catch (error) {
+			release();
+			throw error;
+		}
+	});
+	return { onFrame(next) {
+		if (listener !== void 0) throw new Error("Shared textures already have a consumer");
+		listener = next;
+		return () => {
+			if (listener === next) listener = void 0;
+		};
+	} };
+}
+//#endregion
 //#region lib/types/preload-app.js
 function createProductApi() {
 	return {
@@ -2044,10 +2194,12 @@ function createProductApi() {
 				};
 			}
 		},
+		textures: createSharedTextureClientExport(electron.ipcRenderer),
 		updates: {
 			channels: {
 				get: () => electron.ipcRenderer.invoke(DESKTOP_IPC.updatesChannelGet),
 				set: (channel) => electron.ipcRenderer.invoke(DESKTOP_IPC.updatesChannelSet, channel),
+				unlockNightly: () => electron.ipcRenderer.invoke(DESKTOP_IPC.updatesChannelUnlock),
 				subscribe(listener) {
 					const handle = (_event, state) => {
 						listener(state);
@@ -2073,6 +2225,9 @@ function createProductApi() {
 	};
 }
 if (location.protocol === `dsh-app:` && location.hostname === "app") {
+	navigation.addEventListener("navigate", (event) => {
+		if (new URL(event.destination.url).protocol === "about:") event.preventDefault();
+	});
 	electron.contextBridge.exposeInMainWorld("dshOnboarding", {
 		hasApiKey: () => electron.ipcRenderer.invoke(DESKTOP_IPC.onboardingApiKey),
 		setActive: (active) => {

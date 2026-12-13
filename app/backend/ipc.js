@@ -17,6 +17,7 @@ const { app, dialog, shell } = require("electron");
 const { formatBytes, formatLocalTime, isDirectory, isFile, pathExists } = require("./util");
 const paths = require("./paths");
 const profile = require("./profile");
+const compatibility = require("./compatibility");
 const checkpoints = require("./checkpoints");
 const launcher = require("./launcher");
 const diagnostics = require("./diagnostics");
@@ -129,9 +130,15 @@ class RecoveryController {
     }
     const selectedProfile = this.selectedProfile;
 
-    const profiles = profileNames.map((name) => profile.summarizeProfile(name, home, { sizes }));
+    // The running runtime is a property of the selected install, not of the
+    // profile, so it is resolved once here and handed to every profile summary:
+    // each plugin row is then judged against the same DSH version the
+    // application would report.
+    const runtime = compatibility.runtimeVersionOf(selected);
+    const runtimeVersion = runtime?.version;
+    const profiles = profileNames.map((name) => profile.summarizeProfile(name, home, { sizes, runtimeVersion }));
     if (!profiles.some((entry) => entry.name === selectedProfile)) {
-      profiles.push(profile.summarizeProfile(selectedProfile, home, { sizes }));
+      profiles.push(profile.summarizeProfile(selectedProfile, home, { sizes, runtimeVersion }));
     }
 
     let running = { count: 0, pids: [], mainPids: [], isRunning: false };
@@ -156,7 +163,7 @@ class RecoveryController {
     // the profile *this* gather just read. Reading it from `this.state` while the
     // literal was still being built used the previous gather's rows, so a freshly
     // upgraded plugin kept its stale verdict for one more render.
-    const pluginUpdater = this.summarizeUpdater(selected, home);
+    const pluginUpdater = this.summarizeUpdater(selected, home, runtimeVersion);
     const pluginVersions = this.pluginVersionsSummary(pluginUpdater);
 
     this.state = {
@@ -197,6 +204,10 @@ class RecoveryController {
       })),
       selectedTargetId: selected?.id,
       selected,
+      // The version every plugin verdict was evaluated against, and where it was
+      // read from. `undefined` means the install could not be identified, in
+      // which case no row claims compatibility either way.
+      compatibility: runtime === undefined ? undefined : { runtimeVersion: runtime.version, source: runtime.source },
       running,
       profiles,
       selectedProfile,
@@ -311,14 +322,19 @@ class RecoveryController {
    * manifest cannot be parsed is exactly the profile the console exists for, so
    * every read error is reported as data instead of thrown.
    */
-  summarizeUpdater(target, home) {
+  summarizeUpdater(target, home, runtimeVersion) {
     const profileDir = path.join(home, "profiles", this.selectedProfile);
     const installDir = updater.installDirOf(target);
     try {
       if (!isDirectory(profileDir)) {
         return { available: false, reason: `Profile 目录不存在: ${profileDir}`, profileDir };
       }
-      const summary = updater.summarize(profileDir, { installDir });
+      // Exemptions are per profile, exactly as upstream reads them at boot.
+      const exemptions = compatibility.readExemptions(profileDir);
+      const summary = updater.summarize(profileDir, {
+        installDir,
+        compatibility: { runtimeVersion, exemptions: exemptions.exemptions },
+      });
       return {
         available: true,
         ...summary,

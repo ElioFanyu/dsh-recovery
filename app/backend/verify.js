@@ -15,6 +15,7 @@ const checkpoints = require("./checkpoints");
 const launcher = require("./launcher");
 const paths = require("./paths");
 const awesome = require("./awesome");
+const compatibility = require("./compatibility");
 const { withoutAsar } = require("./asar");
 const { ensureDir, isDirectory, isFile, readJson, removeEntry, writeJsonAtomic } = require("./util");
 
@@ -27,6 +28,9 @@ const FIXTURE_LINKED = "fake-linked";
 // A registry package that declares no homepage and no repository.
 const FIXTURE_NOHOME = "fake-no-home";
 const CORE_BUNDLE = "@deepseek-ai/dsh-base";
+// The fixture install reports this version, so a plugin can declare a range that
+// the "running" runtime does not satisfy without inventing a real DSH build.
+const FIXTURE_RUNTIME_VERSION = "0.0.0-verify";
 
 function sleep(ms) {
   return new Promise((resolve) => {
@@ -150,7 +154,7 @@ function buildFixture(root) {
   fs.writeFileSync(path.join(installDir, "version"), "44.0.0\n");
   writeJsonAtomic(path.join(installDir, "resources", "app", "package.json"), {
     name: "@deepseek-ai/dsh-desktop",
-    version: "0.0.0-verify",
+    version: FIXTURE_RUNTIME_VERSION,
     description: "dsh-recovery --verify fixture; not a real installation",
   });
   writeJsonAtomic(path.join(profileDir, "package.json"), {
@@ -188,6 +192,9 @@ function buildFixture(root) {
     version: "1.0.0",
     homepage: "https://example.invalid/fake-bundle",
     dsh: { bundle: { patch: "./patch.yml" } },
+    // Deliberately out of range for the fixture runtime: this is the plugin the
+    // compatibility checks below expect the panel to refuse.
+    engines: { dsh: ">=0.1.0-0 <0.2.0-0" },
   });
 
   // A synthetic plugin repository plus a synthetic clone of the awesome-list,
@@ -237,6 +244,93 @@ function buildFixture(root) {
  * rules are exercised without touching the network, the real DSH home, or any
  * real submission.
  */
+/**
+ * 版本兼容: the profile summary, the plugin-updater rows, and the exemption file
+ * must all reach the same verdict as the running runtime.
+ *
+ * Runs before 插件管理 because that section moves the fixture bundle out of the
+ * profile and back; the verdicts below describe the state the fixture starts in.
+ */
+async function verifyCompatibility(controller, fixture, result) {
+  const rowOf = (state, name) => (state.selectedProfileDetail?.plugins ?? []).find((plugin) => plugin.name === name);
+  const exemptionFile = path.join(fixture.profileDir, compatibility.COMPATIBILITY_FILENAME);
+  const state = controller.state;
+
+  result.ok(
+    "版本兼容: 从应用清单读出运行版本",
+    state.compatibility?.runtimeVersion === FIXTURE_RUNTIME_VERSION,
+    JSON.stringify(state.compatibility),
+  );
+  const bundleRow = rowOf(state, FIXTURE_BUNDLE);
+  const verdict = bundleRow?.compatibility;
+  result.ok(
+    "版本兼容: 不兼容的插件被标记（未豁免）",
+    verdict !== undefined && verdict.exempted === false && verdict.runtimeVersion === FIXTURE_RUNTIME_VERSION,
+    JSON.stringify(verdict),
+  );
+  result.ok(
+    "版本兼容: 原因指出 engines.dsh 与当前版本",
+    /engines\.dsh/u.test(verdict?.reason ?? "") && (verdict?.reason ?? "").includes(FIXTURE_RUNTIME_VERSION),
+    verdict?.reason,
+  );
+  const depRow = rowOf(state, FIXTURE_DEP);
+  result.ok(
+    "版本兼容: 兼容的插件不产生标记",
+    depRow !== undefined && depRow.compatibility === undefined,
+    JSON.stringify(depRow?.compatibility),
+  );
+  const updaterRow = (state.pluginUpdater?.rows ?? []).find((row) => row.name === FIXTURE_BUNDLE);
+  result.ok(
+    "版本兼容: 插件更新表给出同一判定",
+    updaterRow?.compatibility?.reason === verdict?.reason,
+    updaterRow?.compatibility?.reason,
+  );
+
+  // An exemption names one exact plugin version and one exact runtime version.
+  // Writing the file the way DSH's own plugin manager does must turn the verdict
+  // into "exempted" without touching the package.
+  fs.writeFileSync(
+    exemptionFile,
+    `${JSON.stringify({ [`${FIXTURE_BUNDLE}@1.0.0`]: [FIXTURE_RUNTIME_VERSION] }, undefined, 2)}\n`,
+  );
+  await controller.refresh({ sizes: false });
+  const exempted = rowOf(controller.state, FIXTURE_BUNDLE)?.compatibility;
+  result.ok(
+    "版本兼容: compatibility.json 的精确豁免生效",
+    exempted?.exempted === true && /豁免/u.test(exempted.reason ?? ""),
+    JSON.stringify(exempted),
+  );
+
+  // ... but only for that runtime version: an exemption granted on another
+  // build must not silence the warning here.
+  fs.writeFileSync(exemptionFile, `${JSON.stringify({ [`${FIXTURE_BUNDLE}@1.0.0`]: ["9.9.9"] }, undefined, 2)}\n`);
+  await controller.refresh({ sizes: false });
+  result.ok(
+    "版本兼容: 豁免只对登记的精确版本生效",
+    rowOf(controller.state, FIXTURE_BUNDLE)?.compatibility?.exempted === false,
+    JSON.stringify(rowOf(controller.state, FIXTURE_BUNDLE)?.compatibility),
+  );
+
+  // A damaged exemption file authorizes nothing and is reported instead of
+  // failing the profile: it is exactly the state a recovery console must survive.
+  fs.writeFileSync(exemptionFile, "{ this is not json");
+  await controller.refresh({ sizes: false });
+  const warnings = controller.state.selectedProfileDetail?.compatibility?.warnings ?? [];
+  result.ok(
+    "版本兼容: 损坏的 compatibility.json 只告警不报错",
+    warnings.length > 0 && rowOf(controller.state, FIXTURE_BUNDLE)?.compatibility?.exempted === false,
+    warnings.join("；"),
+  );
+
+  fs.rmSync(exemptionFile, { force: true });
+  await controller.refresh({ sizes: false });
+  result.ok(
+    "版本兼容: 删除豁免文件后恢复为不兼容",
+    rowOf(controller.state, FIXTURE_BUNDLE)?.compatibility !== undefined &&
+      rowOf(controller.state, FIXTURE_BUNDLE).compatibility.exempted === false,
+  );
+}
+
 /**
  * 环境备份: export → inspect → restore into a second, empty home.
  *
@@ -1873,6 +1967,7 @@ async function runVerify({ version, targets }) {
       state.selectedProfileDetail?.manifestError ?? state.selectedProfileDetail?.patchError,
     );
 
+    await verifyCompatibility(controller, fixture, result);
     await verifyPluginManagement(controller, fixture, result);
     await verifyPluginUpdater(controller, fixture, result);
     await verifyUpdaterStall(controller, fixture, result);

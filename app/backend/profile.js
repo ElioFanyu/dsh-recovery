@@ -32,6 +32,7 @@ const {
   writeJsonAtomic,
 } = require("./util");
 const { profilePaths, RECOVERY_STATE_DIR_NAME, resolveProfileDir } = require("./paths");
+const compatibility = require("./compatibility");
 
 /** Packages that must always stay enabled for the application to boot. */
 const CORE_BUNDLES = ["@deepseek-ai/dsh-base", "@deepseek-ai/dsh-web-app"];
@@ -156,8 +157,14 @@ function pluginHomepage(packageJson) {
   return undefined;
 }
 
-/** Package-level description of every declared dependency, plus enabled bundles. */
-function listPlugins(profileDir, manifest) {
+/**
+ * Package-level description of every declared dependency, plus enabled bundles.
+ *
+ * `context` carries the running runtime version and this profile's exemption
+ * list, so a row can say whether the running DSH would load the plugin at all.
+ * Without a version nothing is claimed: a guessed verdict is worse than none.
+ */
+function listPlugins(profileDir, manifest, context = {}) {
   const dependencies = manifest?.dependencies;
   const bundles = enabledBundles(manifest);
   const names = new Set(Object.keys(dependencies !== null && typeof dependencies === "object" ? dependencies : {}));
@@ -187,6 +194,9 @@ function listPlugins(profileDir, manifest) {
       spec: origin.spec,
       homepage: pluginHomepage(packageJson.value),
       installedPath: pathExists(installedDir) ? installedDir : undefined,
+      // undefined when the plugin is compatible (nothing to show) or when its
+      // manifest could not be read at all.
+      compatibility: packageJson.ok ? compatibility.verdict(packageJson.value, context) : undefined,
     });
   }
   return rows;
@@ -270,12 +280,15 @@ function listRemoved(profileDir, { sizes = true } = {}) {
   return result;
 }
 
-function summarizeProfile(name, home, { sizes = true } = {}) {
+function summarizeProfile(name, home, { sizes = true, runtimeVersion } = {}) {
   const dir = resolveProfileDir(name, home);
   const paths = profilePaths(dir);
   const manifest = readManifest(dir);
   const patch = readPatchEntries(dir);
-  const plugins = manifest.ok ? listPlugins(dir, manifest.value) : [];
+  const exemptions = compatibility.readExemptions(dir);
+  const plugins = manifest.ok
+    ? listPlugins(dir, manifest.value, { runtimeVersion, exemptions: exemptions.exemptions })
+    : [];
   return {
     name,
     dir,
@@ -295,6 +308,16 @@ function summarizeProfile(name, home, { sizes = true } = {}) {
     nodeModulesBytes: sizes && isDirectory(paths.nodeModules) ? directorySize(paths.nodeModules) : undefined,
     bundles: manifest.ok ? enabledBundles(manifest.value) : [],
     plugins,
+    // The runtime this profile would be composed against, plus the exact-version
+    // exemptions written into it. Per profile because the exemption file lives
+    // inside the profile, not in the Harness home.
+    compatibility: {
+      runtimeVersion,
+      exemptionsFile: exemptions.file,
+      exemptionsExists: exemptions.exists,
+      exempted: Object.keys(exemptions.exemptions),
+      warnings: exemptions.warnings,
+    },
     removed: listRemoved(dir, { sizes }),
   };
 }

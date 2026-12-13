@@ -34,6 +34,7 @@ const https = require("node:https");
 // keeping a second copy is what keeps "is this a core bundle?" from having two
 // answers that can drift apart.
 const { CORE_BUNDLES } = require("./profile");
+const compatibility = require("./compatibility");
 const SPEC_PATTERN = /^[A-Za-z0-9@:./_#+~^=-]+$/;
 
 // The market the console itself is able to install. `dsh-market` is the older
@@ -761,6 +762,10 @@ function inspectProfile(dir, options = {}) {
   const dependencies = manifest.dependencies ?? {};
   const bundles = bundleList(manifest);
   const installDir = options.installDir;
+  // The running runtime + this profile's exemptions, so a row can be marked
+  // 不兼容 without the panel re-reading every manifest itself. Absent context
+  // (a caller that only wants versions) leaves every verdict undefined.
+  const compatibilityContext = options.compatibility;
   const rows = [];
 
   for (const name of [...new Set([...Object.keys(dependencies), ...bundles])].sort()) {
@@ -780,6 +785,7 @@ function inspectProfile(dir, options = {}) {
       entryDeclared: onDisk === undefined ? false : declaresEntry(onDisk),
       entry: onDisk === undefined ? undefined : entryFile(dir, name, onDisk),
       patchMissing: onDisk === undefined ? null : missingBundlePatch(dir, name, onDisk),
+      compatibility: onDisk === undefined ? undefined : compatibility.verdict(onDisk, compatibilityContext),
       installationProvided: false,
       stale: false,
       problems: [],
@@ -1238,7 +1244,7 @@ function check(dir, name, options = {}) {
 /** One call for the console: inspect + diagnose + the package manager it would use. */
 function summarize(dir, options = {}) {
   const installDir = options.installDir;
-  const report = inspectProfile(dir, { installDir });
+  const report = inspectProfile(dir, { installDir, compatibility: options.compatibility });
   const runner = resolvePnpm(installDir);
   return {
     profileDir: dir,
@@ -1246,6 +1252,12 @@ function summarize(dir, options = {}) {
     dependencies: Object.keys(report.dependencies).length,
     bundles: report.bundles.length,
     rows: report.rows,
+    // The runtime these verdicts were evaluated against, and the exemptions
+    // that turned some of them green again.
+    compatibility: {
+      runtimeVersion: options.compatibility?.runtimeVersion,
+      exempted: Object.keys(options.compatibility?.exemptions ?? {}),
+    },
     inconsistent: report.inconsistent.map((row) => ({ name: row.name, problems: row.problems })),
     stale: staleArtifacts(dir),
     // The panel shows 「安装插件市场」 when this is not installed and 「升级到最新」

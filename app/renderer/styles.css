@@ -388,6 +388,17 @@ body {
   word-break: break-all;
 }
 
+/* One problem the rest of the row cannot express — today: the running DSH
+   refuses this plugin. Amber rather than red: the profile is still intact, the
+   plugin merely will not load. */
+.row__warn {
+  margin-top: 3px;
+  color: #b25e09;
+  font-size: 11.5px;
+  line-height: 1.45;
+  word-break: break-word;
+}
+
 .row__side {
   display: flex;
   align-items: center;

@@ -163,11 +163,14 @@ function card({ icon, title, desc, body, actions, actionsEnd, danger, tags }) {
   ]);
 }
 
-function row({ name, mono, sub, side, muted, plugin }) {
+function row({ name, mono, sub, warn, side, muted, plugin }) {
   return el("div", { class: `row${muted === true ? " row--muted" : ""}${plugin === true ? " row--plugin" : ""}` }, [
     el("div", { class: "row__main" }, [
       el("div", { class: `row__name${mono === true ? " row__name--mono" : ""}`, text: name }),
       sub === undefined ? undefined : el("div", { class: "row__sub", text: sub }),
+      // A second, deliberately marked line: "this row has a problem the rest of
+      // the row cannot express" (today: the running DSH would refuse the plugin).
+      warn === undefined ? undefined : el("div", { class: "row__warn", text: warn }),
     ]),
     el("div", { class: "row__side" }, side ?? []),
   ]);
@@ -1043,6 +1046,15 @@ function renderPlugins() {
   const registryPlugins = bundles.filter((plugin) => plugin.source === "registry");
   const builtinPlugins = bundles.filter((plugin) => plugin.source === "builtin" || plugin.source === undefined);
   const enabledCount = bundles.filter((plugin) => plugin.enabled === true).length;
+  // Compatibility of what is installed now, judged against the running DSH by
+  // the backend. Exempted rows are reported separately: the user already said
+  // yes to that risk, so they must not be counted as work left to do.
+  // Built-ins are never rendered as rows (they cannot be acted on), so counting
+  // them would make the headline disagree with the list below it.
+  const listed = plugins.filter((plugin) => plugin.source !== "builtin");
+  const incompatibleRows = listed.filter((plugin) => plugin.compatibility !== undefined && plugin.compatibility.exempted !== true);
+  const exemptedRows = listed.filter((plugin) => plugin.compatibility?.exempted === true);
+  const runtimeVersion = detail.compatibility?.runtimeVersion ?? state.compatibility?.runtimeVersion;
 
   const stuck = info?.diagnose?.stuck ?? [];
   const notes = info?.diagnose?.notes ?? [];
@@ -1076,6 +1088,8 @@ function renderPlugins() {
       `已启用 ${enabledCount} / ${bundles.length} 个插件 · 本地 ${localPlugins.length} · 联网 ${registryPlugins.length}` +
         (builtinPlugins.length > 0 ? ` · 内置 ${builtinPlugins.length}（未列出）` : "") +
         (patchDisabledCount > 0 ? ` · 补丁层禁用 ${patchDisabledCount} 条` : "") +
+        (incompatibleRows.length > 0 ? ` · ${incompatibleRows.length} 个不兼容` : "") +
+        (exemptedRows.length > 0 ? ` · ${exemptedRows.length} 个已豁免` : "") +
         (problemCount > 0 ? ` · ${problemCount} 处需要处理` : ""),
       [
         button("一键启用全部插件", "enable-all-bundles", undefined, {
@@ -1123,6 +1137,14 @@ function renderPlugins() {
         "改动前会自动创建检查点，可随时回滚。" +
         (running ? " 目标应用正在运行，写入类操作已暂时禁用。" : ""),
     ),
+    incompatibleRows.length > 0
+      ? hint(
+          `「不兼容」表示${runtimeVersion === undefined ? "当前 DSH 版本" : `当前 DSH ${runtimeVersion}`}会拒绝这些插件：` +
+            "列在插件层里的会在启动时被静默跳过（面板仍显示已启用），其它插件行会在组合时被禁用。" +
+            "升级到声明了该版本的插件、或让作者放宽 engines.dsh，才是解决办法；" +
+            "在 profile 的 compatibility.json 里登记精确版本豁免会让 DSH 放行，但风险由你自己承担。",
+        )
+      : undefined,
     running
       ? card({
           danger: true,
@@ -1286,8 +1308,12 @@ function renderPlugins() {
                 plugin.installedLocal === true ? undefined : "未安装在本地",
                 plugin.source === "local" ? plugin.sourcePath ?? plugin.spec : undefined,
               ),
+              warn: plugin.compatibility === undefined ? undefined : plugin.compatibility.reason,
               side: [
                 plugin.source === "local" ? chip("本地", "ok") : undefined,
+                plugin.compatibility === undefined
+                  ? undefined
+                  : chip(plugin.compatibility.exempted === true ? "不兼容·已豁免" : "不兼容", plugin.compatibility.exempted === true ? "warn" : "danger"),
                 chip(plugin.enabled === true ? "在插件层中" : "未启用", plugin.enabled === true ? "ok" : undefined),
               ],
             }),
@@ -1444,6 +1470,11 @@ function pluginRow(plugin, updaterRow, running, versionInfo) {
   const cannotUninstall = core || plugin.quarantinable !== true;
   const local = plugin.source === "local";
   const builtin = plugin.source === "builtin" || plugin.source === undefined;
+  // The profile summary and the updater read the same manifest, so either one
+  // can supply the verdict; the profile's copy is preferred because it covers
+  // rows the updater skips (built-ins, packages outside the dependency list).
+  const compatibility = plugin.compatibility ?? updaterRow?.compatibility;
+  const incompatible = compatibility !== undefined;
   // The row's "open" target follows the source: a local working copy opens its
   // folder, a registry plugin opens its homepage. Both are decided in the
   // backend from the same row data, so this only has to know whether one is
@@ -1475,9 +1506,15 @@ function pluginRow(plugin, updaterRow, running, versionInfo) {
       local ? plugin.sourcePath ?? plugin.spec : undefined,
       problems.length > 0 ? problems.join("；") : undefined,
     ),
+    // A compatible plugin says nothing: only the refused requirement is worth a
+    // line, and printing "兼容" on every one of thirty rows is noise.
+    warn: incompatible ? compatibility.reason : undefined,
     side: [
       chip(plugin.enabled === true ? "已启用" : "已禁用", plugin.enabled === true ? "ok" : undefined),
       outdated ? chip(`可升级 +${latest}`, "warn") : undefined,
+      incompatible
+        ? chip(compatibility.exempted === true ? "不兼容·已豁免" : "不兼容", compatibility.exempted === true ? "warn" : "danger")
+        : undefined,
       button(local || builtin ? "打开文件夹" : "打开官网", "open-plugin", plugin.name, {
         className: "btn--ghost",
         disabled: canOpen !== true,

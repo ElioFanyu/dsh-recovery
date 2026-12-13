@@ -30,16 +30,18 @@
 
 ![「重启按钮」页签](../docs/restart-button-tab.png)
 
-**本机当前状态（2026-11-19 复核，DSH 0.2.2-rc.5）**：官方从 rc.3 升到 rc.5 后 `app.asar` 被整体替换
-（209083008 B），补丁随之消失。已重新解包、重建载荷并重装，`status` 报两个条目「已安装（= 载荷）」。
-rc.3 → rc.5 与 rc.2 → rc.3 一样**只改了一行版本字符串**，编辑表无需任何改动。
+**本机当前状态（2026-12-13 复核，DSH 0.3.0-rc.1）**：这一版**不再只是换版本字符串**——
+`lib/main.js` 848505 → **1042548 B**、`lib/preload-app.cjs` 140570 → **145801 B**。锚点都还在，
+但两处「等长代价」的注释被上游改掉了（`DesktopHostProcess` 的 8 行 `@param` 变成 1 行 `options` 说明），
+另加一条「共享纹理适配器探测」注释精简来吸收多出的字节。重建后 `apply` 回读通过，
+`status` 报两个条目「已安装（= 载荷）」，载荷填充 18 B / 9 B。
 
 但**旧载荷与旧备份一律不能再用**——见「升级流程」第 2 步，以及后面「应用更新后补丁消失」。
 
 **方式二：命令行**（本目录）：
 
 ```bat
-cd "D:\Workspace\DeepSeek Harness\dsh-recovery\restart-button"
+cd "D:\Workspace\workshop\dsh-recovery\restart-button"
 status.cmd     :: 只读：当前 asar 是原始内容还是补丁内容
 install.cmd    :: 写入补丁（可在 DSH 运行中执行）
 verify.cmd     :: 只读：回读两个条目、校验头部 integrity 与语法
@@ -92,7 +94,8 @@ patch.revert({ archive });   // 用备份字节还原
 不会破坏当前会话，只需重启应用生效。
 
 为了凑出「等长」，载荷还做了一点无害的取舍：删掉若干**纯文档 JSDoc 注释**
-（`writeFileAtomic`、`DesktopHostProcess` 构造函数、`syncWindowFullscreen`、`installWindowsMenu`），
+（`writeFileAtomic`、`DesktopHostProcess` 构造函数、共享纹理适配器探测、
+`syncWindowFullscreen`、`installWindowsMenu`），
 并用一行 `// dsh-restart-button-patch:====...`（README 指针）精确补齐剩余差量。
 （这行字面量里的 `dsh-restart-button-patch` 是**已装进线上 asar 的载荷内容**，改名会让载荷哈希
 与线上内容不再相等，所以刻意不改。）
@@ -105,14 +108,17 @@ node lib\build-payload.cjs          :: 只报告：打印每条改动与字节�
 node lib\build-payload.cjs --write  :: 生成 payload\lib\{main.js,preload-app.cjs} + payload\build.json
 ```
 
-- 源码基线：`D:\Workspace\DeepSeek Harness\.dsh-src\lib\{main.js,preload-app.cjs}`（**未打补丁**的
-  解包副本，`build-payload.cjs` 的默认 `DSH_PATCH_SRC`，可用同名环境变量覆盖）。
-  当前这份基线是 **0.2.2-rc.5**：`main.js` 848505 B（sha256 `83741811…`）、
-  `preload-app.cjs` 140570 B（sha256 `cca56f6d…`）。官方再更新时按「升级流程」重新解一遍再指过去。
+- 源码基线：**`app.asar` 里的官方条目本身**。`build-payload.cjs` 直接读归档（不是在磁盘上留一份
+  解包副本），所以「适配当前版本」就是一条命令：官方更新后跑 `--write` 即可，不存在「基线还停在
+  上一版」的隐性错配。手工副本仍可用 `DSH_PATCH_SRC=<目录>` 指向（研究上游改动时用）。
+  - 归档里如果已经是补丁内容，构建会**明确拒绝**并提示去安装或等官方更新，而不是拿自己的产物当源码。
+  - 当前基线是 **0.3.0-rc.1**：`main.js` 1042548 B（sha256 `784a8a42…`）、
+    `preload-app.cjs` 145801 B（sha256 `2e6c749e…`）。
 - 目标长度从 asar 头部实时读取，不写死；长度不符会直接报错中止。
-- 生成的载荷已通过 `node --check`；当前载荷（0.2.2-rc.5）sha256：
-  - `lib/main.js` → `6d2c77cb33991602…`（每次重建都会变，以 `payload/build.json` 为准）
-  - `lib/preload-app.cjs` → `56e0dd4deb0cada1368307737be2c5254f9cd4e7d646f79952877be3ba2d2c01`
+- 生成的载荷已通过 `node --check`；当前载荷（0.3.0-rc.1）sha256：
+  - `lib/main.js` → `0a9e6acdfecc79a7…`
+  - `lib/preload-app.cjs` → `dfff4ce24a5eb2a2…`
+  - 每次重建都会变，以 `payload/build.json` 与 `state.json` 为准。
 
 ### 上游改动对补丁的影响（0.2.2-rc.2 起）
 
@@ -127,8 +133,15 @@ node lib\build-payload.cjs --write  :: 生成 payload\lib\{main.js,preload-app.c
 其余锚点（开发块排版、`applicationItems`、`windowsMenu` 白名单、en/zh 文案、`createButton`、
 方向键、两段被精简的注释）逐字未变——所以 0.2.2-rc.1 那次改的两个候选仍然有效，无需再动。
 
-本次等长取舍量：`main.js` −776 B 注释、+1530 B 代码，剩 86 B 由填充注释吃下；
-`preload-app.cjs` −209 B 注释、+200 B 代码，剩 9 B 同样由填充注释补齐（都在 `MAX_PAD = 400` 以内）。
+**0.3.0-rc.1 的差异**：又一处「等长代价」失效——`DesktopHostProcess` 的 8 行 `@param` 注释被上游
+改写成一行 `options` 说明，旧候选匹配 0 次。现在这一条按 0.3.0-rc.1 的原文整块替换；
+另外新增一条对「共享纹理适配器探测」注释的精简来吸收多出来的字节。开发块排版、
+`applicationItems`、windowsMenu 白名单、en/zh `restartAppHostMenu` 文案、preload 的按钮数组、
+方向键循环、`syncWindowFullscreen` 与 `installWindowsMenu` 两段注释都仍然逐字命中。
+
+本次等长取舍量（0.3.0-rc.1）：`main.js` −993 B 注释、+1455 B 代码（含 −278 B 的开发块），
+剩 18 B 由填充注释吃下；`preload-app.cjs` −209 B 注释、+200 B 代码，剩 9 B 同样由填充注释补齐
+（都在 `MAX_PAD = 400` 以内）。
 
 ### 有没有永久的办法？（结论：没有，但有「自动恢复」）
 
@@ -242,12 +255,14 @@ v1.10.3 的备份判据**只比长度**，于是把 rc.2 的旧备份当成「�
 
 `lib/main.js`
 
-1. 删掉 `applicationItems()` 里的开发块（`...development ? [ 分隔线, 刷新页面, 重启应用与 Host ] : []`，0.2.2 上 −278 B）。
-2. 新增 `RECOVERY_CONSOLE` / `launchRecoveryConsole()` / `restartItems()`（+1371 B）：
+1. 删掉 `applicationItems()` 里的开发块（`...development ? [ 分隔线, 刷新页面, 重启应用与 Host ] : []`，各版本均为 −278 B）。
+2. 新增 `RECOVERY_CONSOLE` / `launchRecoveryConsole()` / `restartItems()`（+1288 B）。
+   恢复器路径**按本仓库位置推导**（`build-payload.cjs` 里由 `PROJECT/../.runtime` 算出），
+   不再写死某一个工作区；运行时仍可用 `DSH_RECOVERY_CONSOLE` 覆盖：
 
 ```js
 const RECOVERY_CONSOLE = process.env.DSH_RECOVERY_CONSOLE
-  ?? "D:\\Workspace\\DeepSeek Harness\\dsh-recovery\\.runtime\\dsh-recovery.exe";
+  ?? "D:\\Workspace\\workshop\\dsh-recovery\\.runtime\\dsh-recovery.exe";
 
 const launchRecoveryConsole = () => new Promise((resolve) => {
   const env = { ...process.env };
