@@ -543,6 +543,22 @@ dsh-recovery/
 
 ## 版本记录
 
+### 2026-12-15 · v1.11.1 · 适配 DSH 0.3.0-rc.2
+
+- 版本号 `1.11.0` → `1.11.1`。适配备 **0.3.0-rc.2**（`app.asar` 244547552 B，
+  `dshBuildCommit` `7196f87a0274`）。这次只有 `lib/main.js` 变了：1042548 → **1050174 B**
+  （+7619 B）；`lib/preload-app.cjs` 与 rc.1 逐字节相同（都是 145801 B）。
+- **重启按钮补丁重新适配**：载荷构建直接以 `app.asar` 里的官方条目为基线，
+  锚点全部原样命中，等长代价仍是 18 B / 9 B，无需改编辑表。
+  已安装并回读校验：两个条目「已安装（= 载荷）」，头部 integrity 与 `node --check` 均通过。
+  rc.1 的旧备份已自动归档到 `backup/stale-0.3.0-rc.1-644b8bfaad07-…`，新备份对应 rc.2。
+- **插件版本兼容判定**对新版本照常工作（运行版本从 `app.asar!/dsh-app-boot` 读得 `0.3.0-rc.2`）。
+  本机 desktop Profile 现在 49 个插件、**3 个不兼容**（rc.1 时是 13 个，其中 10 个的声明已随插件
+  自身升级而放宽）：`@deepseek-ai/dsh-subagent-claude-code` 与 `dsh-subagent-codex` 的 peer 精确
+  钉在 `0.3.0-rc.1`，`dsh-comfyui` 的 `engines.dsh` 上界仍是 `<0.3.0-0`。
+- 自检：`--self-check` 0 issues、`--verify` **182/182**（含 9 项兼容性断言）、`--ui-check`
+  **0 issues / 11 张截图**（界面正确显示「3 个不兼容」与原因）、`node --test` **23/23**。
+
 ### 2026-12-13 · v1.11.0 · 适配 DSH 0.3.0-rc.1、插件兼容性、重启按钮补丁重建
 
 - 版本号 `1.10.7` → `1.11.0`。适配备 **0.3.0-rc.1**（`app.asar` 243496048 B，

@@ -1,14 +1,14 @@
 {
-  "builtAt": "2026-12-13T03:47:31.218Z",
+  "builtAt": "2026-12-15T06:58:52.498Z",
   "asar": "D:\\Dev Tools\\DeepSeek Harness\\resources\\app.asar",
   "source": "asar",
-  "build": "0.3.0-rc.1+644b8bfaad07",
+  "build": "0.3.0-rc.2+7196f87a0274",
   "targets": [
     {
       "file": "main.js",
-      "bytes": 1042548,
+      "bytes": 1050174,
       "padding": 18,
-      "target": 1042548
+      "target": 1050174
     },
     {
       "file": "preload-app.cjs",
