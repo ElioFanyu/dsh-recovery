@@ -1,12 +1,12 @@
 {
-  "toolVersion": "1.11.1",
-  "installedAt": "2026-12-15T07:10:03.632Z",
+  "toolVersion": "1.12.0",
+  "installedAt": "2026-12-18T02:27:43.613Z",
   "archive": "D:\\Dev Tools\\DeepSeek Harness\\resources\\app.asar",
   "entries": [
     {
       "entryPath": "lib/main.js",
       "action": "skip",
-      "hash": "8db69488ee8b68881dbaa2880b384d4b1bb3e29af30193615cc8fc8f63e6b3a5",
+      "hash": "cb444240e17f6fe34f7596561e2a6fa548ad05f376ac3982f5afe298a74a3a56",
       "size": 1050174,
       "note": "已经是载荷内容",
       "backup": "kept"

@@ -297,28 +297,38 @@ const apply = (text, edit) => {
  * instead, which is what makes it possible to study an upstream change without
  * touching the installed application.
  */
-const readBaseline = (fd, header) => {
+const readBaseline = (fd, header, source) => {
   const targets = {
     "main.js": entryAt(header.json, "lib/main.js").size,
     "preload-app.cjs": entryAt(header.json, "lib/preload-app.cjs").size
   };
   const files = {};
   for (const file of ["main.js", "preload-app.cjs"]) {
-    files[file] = SRC === undefined
+    files[file] = source === undefined
       ? readEntry(fd, header, `lib/${file}`).buf.toString("utf8")
-      : fs.readFileSync(path.join(SRC, file), "utf8");
+      : fs.readFileSync(path.join(source, file), "utf8");
   }
   const manifest = JSON.parse(readEntry(fd, header, "package.json").buf.toString("utf8"));
   return { targets, files, version: manifest.version, commit: typeof manifest.dshBuildCommit === "string" ? manifest.dshBuildCommit : undefined };
 };
 
-const main = () => {
-  const fd = fs.openSync(ASAR, "r");
+/**
+ * Builds both payloads for one archive.
+ *
+ * Exported so the patch library can rebuild on its own when the shipped payload
+ * belongs to an older DSH build: after an official update the archive holds the
+ * official entries again, and rebuilding from them is exactly the work the
+ * command line does. `outDir` is the payload `lib` directory; the build identity
+ * (`build.json`) is written next to it. Defaults match the command line.
+ */
+function build({ archive = ASAR, outDir = OUT, source = SRC, write = WRITE, log = (line) => process.stdout.write(`${line}\n`) } = {}) {
+  const emit = (line) => log(line);
+  const fd = fs.openSync(archive, "r");
   let baseline;
   let current;
   try {
     const header = readHeader(fd);
-    baseline = readBaseline(fd, header);
+    baseline = readBaseline(fd, header, source);
     current = {
       "main.js": sha256(readEntry(fd, header, "lib/main.js").buf),
       "preload-app.cjs": sha256(readEntry(fd, header, "lib/preload-app.cjs").buf)
@@ -326,34 +336,35 @@ const main = () => {
   } finally {
     fs.closeSync(fd);
   }
-  process.stdout.write(`asar      ${ASAR}\n`);
-  process.stdout.write(`应用构建  ${baseline.version ?? "(未知)"}${baseline.commit === undefined ? "" : `+${baseline.commit.slice(0, 12)}`}\n`);
-  process.stdout.write(`源码      ${SRC ?? "（归档内的官方条目）"}\n`);
-  process.stdout.write(`目标长度  main.js ${baseline.targets["main.js"]}  preload-app.cjs ${baseline.targets["preload-app.cjs"]}\n`);
-  process.stdout.write(`当前散列  main.js ${current["main.js"].slice(0, 16)}  preload-app.cjs ${current["preload-app.cjs"].slice(0, 16)}\n\n`);
+  emit(`asar      ${archive}`);
+  emit(`应用构建  ${baseline.version ?? "(未知)"}${baseline.commit === undefined ? "" : `+${baseline.commit.slice(0, 12)}`}`);
+  emit(`源码      ${source ?? "（归档内的官方条目）"}`);
+  emit(`目标长度  main.js ${baseline.targets["main.js"]}  preload-app.cjs ${baseline.targets["preload-app.cjs"]}`);
+  emit(`当前散列  main.js ${current["main.js"].slice(0, 16)}  preload-app.cjs ${current["preload-app.cjs"].slice(0, 16)}`);
+  emit("");
 
   const report = [];
   for (const file of ["main.js", "preload-app.cjs"]) {
-    const source = baseline.files[file];
-    const sourceHash = sha256(Buffer.from(source));
-    process.stdout.write(`${file}  原始 ${byteLength(source)} 字节  sha256 ${sourceHash.slice(0, 16)}\n`);
+    const original = baseline.files[file];
+    const sourceHash = sha256(Buffer.from(original));
+    emit(`${file}  原始 ${byteLength(original)} 字节  sha256 ${sourceHash.slice(0, 16)}`);
     // When the archive is the baseline, an entry that already equals the payload
     // means the patch is installed: rebuilding from it would derive the patch
     // from itself. That only makes sense after an update replaced the archive.
-    const payloadFile = path.join(OUT, file);
-    if (SRC === undefined && fs.existsSync(payloadFile) && sha256(fs.readFileSync(payloadFile)) === sourceHash) {
+    const payloadFile = path.join(outDir, file);
+    if (source === undefined && fs.existsSync(payloadFile) && sha256(fs.readFileSync(payloadFile)) === sourceHash) {
       throw new Error(`${file}: 归档里已经是载荷内容（补丁已安装）——只有官方更新整包替换过 app.asar 之后才需要重建载荷`);
     }
-    let text = source;
+    let text = original;
     for (const edit of edits.filter((entry) => entry.file === file)) {
       const before = byteLength(text);
       text = apply(text, edit);
       const delta = byteLength(text) - before;
-      process.stdout.write(`  ${delta >= 0 ? "+" : ""}${String(delta).padStart(6)}  ${edit.name}\n`);
+      emit(`  ${delta >= 0 ? "+" : ""}${String(delta).padStart(6)}  ${edit.name}`);
     }
     const target = baseline.targets[file];
     const gap = target - byteLength(text);
-    process.stdout.write(`  小计 ${byteLength(text)} 字节；距目标 ${gap} 字节（正数=由填充注释补齐，负数=还要再精简 ${-gap} 字节注释）\n`);
+    emit(`  小计 ${byteLength(text)} 字节；距目标 ${gap} 字节（正数=由填充注释补齐，负数=还要再精简 ${-gap} 字节注释）`);
     if (gap < 0) throw new Error(`${file}: 仍多出 ${-gap} 字节，需要再精简注释`);
     if (gap > MAX_PAD) throw new Error(`${file}: 需填充 ${gap} 字节，超过上限 ${MAX_PAD}`);
     const marker = "__PAD__";
@@ -363,21 +374,25 @@ const main = () => {
     if (byteLength(text) !== target) throw new Error(`${file}: 填充后 ${byteLength(text)} 字节 ≠ ${target}`);
     if (text.includes("__PAD__")) throw new Error(`${file}: 填充标记未被替换`);
     report.push({ file, bytes: byteLength(text), padding: gap, target });
-    if (WRITE) {
-      fs.mkdirSync(OUT, { recursive: true });
-      fs.writeFileSync(path.join(OUT, file), text, "utf8");
-      process.stdout.write(`  已写出 ${path.join(OUT, file)}\n`);
+    if (write) {
+      fs.mkdirSync(outDir, { recursive: true });
+      fs.writeFileSync(path.join(outDir, file), text, "utf8");
+      emit(`  已写出 ${path.join(outDir, file)}`);
     }
-    process.stdout.write("\n");
+    emit("");
   }
-  if (WRITE) fs.writeFileSync(path.join(PROJECT, "payload", "build.json"), `${JSON.stringify({
+  const identity = {
     builtAt: new Date().toISOString(),
-    asar: ASAR,
-    source: SRC ?? "asar",
+    asar: archive,
+    source: source ?? "asar",
     build: baseline.commit === undefined ? baseline.version : `${baseline.version}+${baseline.commit.slice(0, 12)}`,
     targets: report
-  }, null, 2)}\n`, "utf8");
-  process.stdout.write(WRITE ? "payload 已生成\n" : "仅报告（加 --write 生成 payload）\n");
-};
+  };
+  if (write) fs.writeFileSync(path.join(outDir, "..", "build.json"), `${JSON.stringify(identity, null, 2)}\n`, "utf8");
+  emit(write ? "payload 已生成" : "仅报告（加 --write 生成 payload）");
+  return identity;
+}
 
-main();
+if (require.main === module) build();
+
+module.exports = { build };

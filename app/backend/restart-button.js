@@ -92,8 +92,12 @@ function summarize(target) {
       installedCount: result.installed,
       entryTotal: patch.ENTRIES.length,
       conclusion: result.conclusion,
+      // Which payload this verdict was measured against: the shipped one, or a
+      // payload rebuilt into .runtime for this exact DSH build.
+      payloadDir: result.payloadDir,
+      payloadBuild: result.payloadBuild,
       entries,
-      payloads: patch.payloadHashes().map((payload) => ({
+      payloads: patch.payloadHashes(result.payloadDir).map((payload) => ({
         entryPath: payload.entryPath,
         file: payload.file,
         exists: payload.exists,

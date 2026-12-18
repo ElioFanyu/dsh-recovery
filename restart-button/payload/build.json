@@ -1,8 +1,8 @@
 {
-  "builtAt": "2026-12-15T06:58:52.498Z",
+  "builtAt": "2026-12-18T02:15:04.715Z",
   "asar": "D:\\Dev Tools\\DeepSeek Harness\\resources\\app.asar",
   "source": "asar",
-  "build": "0.3.0-rc.2+7196f87a0274",
+  "build": "0.3.0-rc.3+4dc8703c334f",
   "targets": [
     {
       "file": "main.js",

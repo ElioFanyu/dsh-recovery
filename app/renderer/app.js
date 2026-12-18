@@ -827,6 +827,12 @@ function renderQuick() {
 
   const nodes = [
     hint("选择适合当前问题的恢复方式。不确定原因时，可先尝试安全模式；如果已有故障线索，也可以直接管理插件、重置插件集或恢复检查点。"),
+    // 重启按钮: DSH replaces app.asar wholesale on every official update, so the
+    // restart-button patch disappears each time. It used to live only in its
+    // own tab; putting it first on the panel people open after an update makes
+    // "加回重启按钮" one click (the backend rebuilds a stale payload for the
+    // current build automatically).
+    restartButtonQuickCard(running),
     card({
       icon: "🛡",
       title: "安全模式",
@@ -872,6 +878,64 @@ function renderQuick() {
   }
 
   return nodes;
+}
+
+/**
+ * 快速恢复面板上的「重启按钮」卡。
+ *
+ * 三种状态各说一句话：已装且当前运行的 DSH 是在安装之后启动的（已生效）、
+ * 已装但运行中的实例更早（待重启生效）、没装（更新后被清掉或从未安装，给
+ * 「加入重启按钮」）。是否生效用安装时间与进程启动时间比较得出，所以不会在
+ * 装好后仍含糊地说「重启后生效」。
+ */
+function restartButtonQuickCard(running) {
+  const patch = state.restartButton;
+  if (patch === undefined) return undefined;
+  const details = button("查看详情", "tab", "restart", { className: "btn--ghost" });
+  if (patch.available !== true) {
+    return card({
+      icon: "🔁",
+      title: "重启按钮",
+      desc: `读不到重启按钮补丁的状态：${patch.reason ?? "原因未知"}`,
+      tags: [chip("不可用", "warn")],
+      actions: [details],
+    });
+  }
+  if (patch.installed === true) {
+    const installedAt = Date.parse(patch.installedAt ?? "");
+    const startedAt = Date.parse(state.running?.started ?? "");
+    const needsRestart = running === true && Number.isFinite(installedAt) && Number.isFinite(startedAt) && startedAt < installedAt;
+    return card({
+      icon: "🔁",
+      title: "重启按钮",
+      desc: needsRestart
+        ? "补丁已加入，但当前运行中的 DeepSeek Harness 是在安装之前启动的：重启一次后，「应用」「编辑」右侧就会出现「重启」按钮。"
+        : running === true
+          ? "补丁已加入，当前运行的 DeepSeek Harness 已带「重启」按钮。"
+          : "补丁已加入。启动 DeepSeek Harness 后，「应用」「编辑」右侧会出现「重启」按钮。",
+      tags: [chip("已安装", "ok"), needsRestart ? chip("待重启生效", "warn") : undefined],
+      actions: [
+        needsRestart ? button("重启 DSH 使其生效", "restart", "normal", { className: "btn--primary" }) : undefined,
+        details,
+      ],
+    });
+  }
+  const stale = patch.entries.some((entry) => entry.verdict === "stale" || entry.hasStaleBackup === true);
+  const unknown = patch.entries.some((entry) => entry.verdict === "unknown");
+  return card({
+    icon: "🔁",
+    title: "重启按钮",
+    desc: stale
+      ? "DeepSeek Harness 更新后 app.asar 被整包替换，重启按钮补丁被清掉了。点「加入重启按钮」即可按当前版本重新装回；安装不改变条目长度，应用运行时也能安全执行。"
+      : unknown
+        ? "两个条目的内容既不是补丁载荷也不是原始备份。可以直接重新安装覆盖，或先到「重启按钮」页签校验内容。"
+        : "给 DeepSeek Harness 的「应用」「编辑」右侧加一个「重启」按钮：刷新页面 / 重启应用与Host / 重启到恢复模式。",
+    tags: [chip(stale ? "更新后失效" : unknown ? "内容未知" : "未安装", "warn")],
+    actions: [
+      button("加入重启按钮", "restart-button-apply", undefined, { className: "btn--primary" }),
+      details,
+    ],
+  });
 }
 
 /**

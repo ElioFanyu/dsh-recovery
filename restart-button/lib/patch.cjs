@@ -29,7 +29,7 @@ const DEFAULT_BACKUP_DIR = path.join(ROOT, "backup");
 const DEFAULT_STATE_FILE = path.join(ROOT, "state.json");
 const ENTRIES = ["lib/main.js", "lib/preload-app.cjs"];
 const DEFAULT_ARCHIVE = "D:\\Dev Tools\\DeepSeek Harness\\resources\\app.asar";
-const TOOL_VERSION = "1.11.1";
+const TOOL_VERSION = "1.12.0";
 
 const none = () => {};
 const short = (hash) => (hash ? `${hash.slice(0, 16)}…` : "(无)");
@@ -198,6 +198,102 @@ function payloadHashes(dir = PAYLOAD_DIR) {
   });
 }
 
+// --- payload identity -------------------------------------------------------
+//
+// A payload is built for one application build: its bytes are the official
+// entries with the restart menu edited in, at exactly the same length. DSH
+// replaces the whole app.asar on update, so the shipped payload starts belonging
+// to the *previous* build. Sizes are not enough to notice (rc.2 and rc.3 have
+// byte-identical lengths and different content), which is why the build identity
+// recorded in build.json is compared with the archive's `version+commit`.
+//
+// When they differ, `apply` rebuilds from the archive's own entries into
+// `.runtime/payload/<build>/` (gitignored) and applies that: after an official
+// update the archive is the official baseline again, so "adapt to the current
+// version" is the same build the command line would do. The shipped payload in
+// `payload/` is left untouched, so the repository stays clean for self-update.
+
+const AUTO_PAYLOAD_ROOT = path.resolve(ROOT, "..", ".runtime", "payload");
+
+/** The `build` field recorded next to a payload `lib` directory, if any. */
+function payloadBuildOf(dir) {
+  try {
+    const file = path.join(path.dirname(dir), "build.json");
+    return JSON.parse(fs.readFileSync(file, "utf8")).build;
+  } catch {
+    return undefined;
+  }
+}
+
+const buildSlug = (buildId) => String(buildId).replace(/[^0-9A-Za-z.]+/gu, "-");
+
+/** Where an automatically rebuilt payload for this build lives. */
+function autoPayloadDir(buildId) {
+  return path.join(AUTO_PAYLOAD_ROOT, buildSlug(buildId), "lib");
+}
+
+/**
+ * Which payload directory describes this archive: the one the caller named
+ * (self tests), the shipped payload when its build matches, else a previously
+ * rebuilt payload for this exact build. Falls back to the shipped payload so
+ * status can still show the mismatch.
+ */
+function payloadDirFor(buildId, explicit) {
+  if (explicit !== undefined) return explicit;
+  if (buildId === undefined) return PAYLOAD_DIR;
+  if (payloadBuildOf(PAYLOAD_DIR) === buildId) return PAYLOAD_DIR;
+  const auto = autoPayloadDir(buildId);
+  if (ENTRIES.every((entryPath) => fs.existsSync(path.join(auto, path.basename(entryPath))))) return auto;
+  return PAYLOAD_DIR;
+}
+
+/**
+ * Rebuilds the payload for `buildId` from the archive's official entries.
+ *
+ * Only safe while the entries are unpatched: deriving the patch from bytes that
+ * already contain it would fail on the removed anchors anyway, but the message
+ * should say what is really wrong. Throws with the build's own explanation when
+ * upstream changed something the edit table does not recognise.
+ */
+function rebuildPayload(archivePath, buildId, log) {
+  const { build } = require("./build-payload.cjs");
+  const fd = openArchive(archivePath, "r");
+  try {
+    const header = asar.readHeader(fd);
+    for (const entryPath of ENTRIES) {
+      const snap = snapshot(fd, entryPath);
+      const shipped = path.join(PAYLOAD_DIR, path.basename(entryPath));
+      if (fs.existsSync(shipped) && snap.hash === asar.sha256(fs.readFileSync(shipped))) {
+        throw new Error(`${entryPath} 已经是补丁内容（当前归档被部分或全部打过补丁），不能从它重建载荷；请先还原为官方内容`);
+      }
+    }
+  } finally {
+    fs.closeSync(fd);
+  }
+  const dir = autoPayloadDir(buildId);
+  log(`载荷      仓库里的载荷属于 ${payloadBuildOf(PAYLOAD_DIR) ?? "(未知构建)"}，当前应用是 ${buildId}`);
+  log("载荷      按当前 app.asar 里的官方条目重建载荷…");
+  try {
+    build({ archive: archivePath, outDir: dir, source: undefined, write: true, log: (line) => log(line === "" ? "" : `  ${line}`) });
+  } catch (error) {
+    throw new Error(
+      `当前 DSH（${buildId}）与仓库里的载荷不匹配，自动重建载荷失败：${error.message}。` +
+        `这说明上游改动了补丁要改的代码，需要更新 restart-button/lib/build-payload.cjs 的编辑表后才能适配。`,
+    );
+  }
+  log(`载荷      已重建到 ${dir}`);
+  return dir;
+}
+
+/** The payload directory `apply` should use for this archive. */
+function resolvePayloadDir(archivePath, buildId, explicit, log) {
+  if (explicit !== undefined) return explicit;
+  if (buildId === undefined) return PAYLOAD_DIR;
+  const known = payloadDirFor(buildId, undefined);
+  if (payloadBuildOf(known) === buildId) return known;
+  return rebuildPayload(archivePath, buildId, log);
+}
+
 function openArchive(archivePath, flags) {
   try {
     return fs.openSync(archivePath, flags);
@@ -289,7 +385,7 @@ function status(options = {}) {
   return withoutAsar(() => statusRaw(options));
 }
 
-function statusRaw({ archive = DEFAULT_ARCHIVE, backupDir, stateFile, payloadDir = PAYLOAD_DIR, log = none } = {}) {
+function statusRaw({ archive = DEFAULT_ARCHIVE, backupDir, stateFile, payloadDir, log = none } = {}) {
   const paths = pathsFor(archive, { backupDir, stateFile });
   const manifestFile = path.join(paths.backupDir, "manifest.json");
   const manifest = fs.existsSync(manifestFile) ? JSON.parse(fs.readFileSync(manifestFile, "utf8")) : { entries: {} };
@@ -299,17 +395,18 @@ function statusRaw({ archive = DEFAULT_ARCHIVE, backupDir, stateFile, payloadDir
     const header = asar.readHeader(fd);
     const buildId = archiveBuildId(fd, header);
     const currentVersion = readRootManifest(fd, header)?.version;
+    const dir = payloadDirFor(buildId, payloadDir);
     const entries = [];
     log(`asar      ${paths.archive}`);
     if (buildId !== undefined) log(`应用构建  ${buildId}`);
-    log(`载荷目录  ${payloadDir}`);
+    log(`载荷目录  ${dir}`);
     log(`状态文件  ${paths.stateFile}${state ? "" : "（不存在，可能尚未安装）"}`);
     if (state?.installedAt) log(`安装时间  ${state.installedAt}`);
     log("");
     for (const entryPath of ENTRIES) {
       const snap = snapshot(fd, entryPath);
-      const payloadFile = path.join(payloadDir, path.basename(entryPath));
-      const payload = fs.existsSync(payloadFile) ? payloadFor(entryPath, payloadDir) : null;
+      const payloadFile = path.join(dir, path.basename(entryPath));
+      const payload = fs.existsSync(payloadFile) ? payloadFor(entryPath, dir) : null;
       const backupFile = path.join(paths.backupDir, backupName(entryPath));
       const backupBuf = fs.existsSync(backupFile) ? fs.readFileSync(backupFile) : null;
       // The manifest records which build each backup came from; a backup saved
@@ -353,7 +450,18 @@ function statusRaw({ archive = DEFAULT_ARCHIVE, backupDir, stateFile, payloadDir
     const installed = entries.filter((entry) => entry.verdict === "installed").length;
     const conclusion = installed === ENTRIES.length ? "installed" : installed === 0 ? "absent" : "partial";
     log(conclusion === "installed" ? "结论：重启按钮补丁已安装（重启 DeepSeek Harness 后生效）。" : conclusion === "absent" ? "结论：未安装补丁。" : "结论：只有部分条目是载荷内容，请运行 apply 修复。");
-    return { archive: paths.archive, backupDir: paths.backupDir, stateFile: paths.stateFile, layout: paths.layout, installedAt: state?.installedAt ?? null, entries, installed, conclusion };
+    return {
+      archive: paths.archive,
+      backupDir: paths.backupDir,
+      stateFile: paths.stateFile,
+      layout: paths.layout,
+      installedAt: state?.installedAt ?? null,
+      payloadDir: dir,
+      payloadBuild: payloadBuildOf(dir),
+      entries,
+      installed,
+      conclusion
+    };
   } finally {
     fs.closeSync(fd);
   }
@@ -363,7 +471,7 @@ function verify(options = {}) {
   return withoutAsar(() => verifyRaw(options));
 }
 
-function verifyRaw({ archive = DEFAULT_ARCHIVE, backupDir, stateFile, payloadDir = PAYLOAD_DIR, log = none } = {}) {
+function verifyRaw({ archive = DEFAULT_ARCHIVE, backupDir, stateFile, payloadDir, log = none } = {}) {
   const paths = pathsFor(archive, { backupDir, stateFile });
   const fd = openArchive(paths.archive, "r");
   const entries = [];
@@ -371,12 +479,13 @@ function verifyRaw({ archive = DEFAULT_ARCHIVE, backupDir, stateFile, payloadDir
   try {
     log(`asar      ${paths.archive}`);
     log("");
+    const dir = payloadDirFor(archiveBuildId(fd, asar.readHeader(fd)), payloadDir);
     for (const entryPath of ENTRIES) {
       const snap = snapshot(fd, entryPath);
       const integrity = integrityOk(snap);
       const syntax = syntaxCheck(snap.buf, path.basename(entryPath));
-      const payloadFile = path.join(payloadDir, path.basename(entryPath));
-      const isPayload = fs.existsSync(payloadFile) && asar.sha256(payloadFor(entryPath, payloadDir)) === snap.hash;
+      const payloadFile = path.join(dir, path.basename(entryPath));
+      const isPayload = fs.existsSync(payloadFile) && asar.sha256(payloadFor(entryPath, dir)) === snap.hash;
       const ok = integrity.ok && syntax.ok && isPayload;
       if (!ok) failures += 1;
       entries.push({ entryPath, size: snap.size, hash: snap.hash, integrity, syntax, isPayload, ok });
@@ -462,9 +571,8 @@ function apply(options = {}) {
   return withoutAsar(() => applyRaw(options));
 }
 
-function applyRaw({ archive = DEFAULT_ARCHIVE, backupDir, stateFile, payloadDir = PAYLOAD_DIR, log = none } = {}) {
+function applyRaw({ archive = DEFAULT_ARCHIVE, backupDir, stateFile, payloadDir, log = none } = {}) {
   const paths = pathsFor(archive, { backupDir, stateFile });
-  const payloads = new Map(ENTRIES.map((entryPath) => [entryPath, payloadFor(entryPath, payloadDir)]));
   fs.mkdirSync(paths.backupDir, { recursive: true });
   const manifestFile = path.join(paths.backupDir, "manifest.json");
   const manifest = fs.existsSync(manifestFile) ? JSON.parse(fs.readFileSync(manifestFile, "utf8")) : { entries: {} };
@@ -473,11 +581,17 @@ function applyRaw({ archive = DEFAULT_ARCHIVE, backupDir, stateFile, payloadDir 
   const fd = openArchive(paths.archive, "r+");
   const report = [];
   let changed = 0;
+  let usedPayloadDir = payloadDir;
   try {
     const header = asar.readHeader(fd);
     const buildId = archiveBuildId(fd, header);
     const currentVersion = readRootManifest(fd, header)?.version;
     if (buildId !== undefined) log(`应用构建  ${buildId}`);
+    // The shipped payload may belong to an older build (DSH was updated). Then
+    // rebuild from the archive's official entries for this exact build; an
+    // explicit payloadDir (self tests) is always trusted as given.
+    usedPayloadDir = resolvePayloadDir(paths.archive, buildId, payloadDir, log);
+    const payloads = new Map(ENTRIES.map((entryPath) => [entryPath, payloadFor(entryPath, usedPayloadDir)]));
     for (const entryPath of ENTRIES) {
       const snap = snapshot(fd, entryPath);
       const payload = payloads.get(entryPath);
@@ -507,14 +621,19 @@ function applyRaw({ archive = DEFAULT_ARCHIVE, backupDir, stateFile, payloadDir 
     fs.closeSync(fd);
   }
 
-  const readback = verify({ archive: paths.archive, backupDir: paths.backupDir, stateFile: paths.stateFile, payloadDir, log: (line) => log(line === "" ? "" : `回读 ${line.trim()}`) });
+  const readback = verify({ archive: paths.archive, backupDir: paths.backupDir, stateFile: paths.stateFile, payloadDir: usedPayloadDir, log: (line) => log(line === "" ? "" : `回读 ${line.trim()}`) });
   if (readback.failures > 0) {
     return { archive: paths.archive, backupDir: paths.backupDir, stateFile: paths.stateFile, ok: false, changed, entries: report, readback, error: `回读校验失败 ${readback.failures} 项，可执行 revert 恢复备份` };
   }
 
+  // A run that only skipped (the archive already held the payload) must not move
+  // `installedAt` forward: the quick-recovery card compares it with the running
+  // app's start time to tell "already active" from "restart needed", and a
+  // refreshed timestamp would make an active patch look like it needs a restart.
+  const previousState = readState(paths.stateFile);
   const state = {
     toolVersion: TOOL_VERSION,
-    installedAt: new Date().toISOString(),
+    installedAt: changed === 0 && typeof previousState?.installedAt === "string" ? previousState.installedAt : new Date().toISOString(),
     archive: paths.archive,
     entries: report,
     backupDir: paths.backupDir,

@@ -340,6 +340,35 @@ async function runUiCheck({ shot }) {
     const lockWording = quickPanel.text.includes("被独占");
     const hasCount = /\d+\s*条\s*dsh-auth-/u.test(quickPanel.text);
     if (lockWording && hasCount) issues.push("残留 cookie 卡片在文件被占用时仍然报出了条目数（会误导）");
+
+    // 重启按钮: DSH replaces app.asar on every update, so the patch vanishes each
+    // time. The first panel the console opens must carry the one-click way to
+    // put it back — not only the separate 重启按钮 tab. Assert the card is on
+    // 快速恢复 and that its button matches the patch state (installed -> no
+    // "加入重启按钮"; missing -> it must be there and enabled).
+    const quickRestart = await win.webContents.executeJavaScript(
+      `(() => {
+        const p = document.querySelector('.panel[data-panel="quick"]');
+        if (p === null) return null;
+        const card = [...p.querySelectorAll('section.card')].find((c) => c.querySelector('.card__title')?.textContent === '重启按钮');
+        if (card === undefined) return { found: false };
+        return {
+          found: true,
+          text: card.innerText,
+          buttons: [...card.querySelectorAll('button[data-action]')].map((b) => ({ action: b.dataset.action, arg: b.dataset.arg, label: b.textContent, disabled: b.disabled })),
+        };
+      })()`,
+    );
+    if (quickRestart === null || quickRestart.found !== true) {
+      issues.push("快速恢复面板缺少「重启按钮」卡片（更新后无法在面板上一键加回重启按钮）");
+    } else {
+      if (/undefined/u.test(quickRestart.text)) issues.push("快速恢复面板的「重启按钮」卡片出现了 undefined 文字");
+      const applyButton = quickRestart.buttons.find((b) => b.action === "restart-button-apply");
+      const installedText = /已安装/u.test(quickRestart.text);
+      if (installedText && applyButton !== undefined) issues.push("快速恢复面板：「重启按钮」已安装时仍显示「加入重启按钮」按钮");
+      if (!installedText && applyButton === undefined) issues.push("快速恢复面板：「重启按钮」未安装时缺少「加入重启按钮」按钮");
+      if (applyButton !== undefined && applyButton.label !== "加入重启按钮") issues.push(`快速恢复面板：按钮文案是「${applyButton.label}」而不是「加入重启按钮」`);
+    }
   }  // The reported bug only appears while the application is stopped, which the
   // live window cannot always reproduce (it may well be running). Ask the
   // renderer for both states of the real builder instead.
@@ -725,15 +754,23 @@ async function runUiCheck({ shot }) {
   // has to tolerate.
   const extraShots = {};
   for (const [panelId, suffix] of [["quick", "quick"], ["plugins", "plugins"], ["awesome", "awesome"], ["checkpoints", "checkpoints"], ["data", "data"], ["diagnostics", "diagnostics"]]) {
-    await win.webContents.executeJavaScript(`document.querySelector('[data-action="tab"][data-arg="${panelId}"]').click()`);
-    await sleep(400);
+    // Switch tab AND reset the shared scroll container: `.panels` keeps its
+    // scrollTop across tab switches, so after the plugins list was scrolled to
+    // 联网插件 the quick-recovery shot started halfway down the page and cut the
+    // top cards (including the restart-button card) out of the picture.
+    await win.webContents.executeJavaScript(
+      `(() => { document.querySelector('[data-action="tab"][data-arg="${panelId}"]').click(); const host = document.querySelector('.panels'); if (host !== null) host.scrollTop = 0; return new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve(true)))); })()`,
+    );
+    await sleep(600);
     const file = uiShots.shotSibling(shot, suffix);
     const image = await win.webContents.capturePage();
     const written = takeShot(file, image);
     extraShots[suffix] = { file: written.file, bytes: written.bytes };
   }
 
-  await win.webContents.executeJavaScript("document.querySelector('[data-action=\"tab\"][data-arg=\"restart\"]').click()");
+  await win.webContents.executeJavaScript(
+    "(() => { document.querySelector('[data-action=\"tab\"][data-arg=\"restart\"]').click(); const host = document.querySelector('.panels'); if (host !== null) host.scrollTop = 0; })()",
+  );
   await sleep(400);
 
   const panel = await win.webContents.executeJavaScript(
