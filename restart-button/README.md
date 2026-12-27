@@ -30,16 +30,18 @@
 
 ![「重启按钮」页签](../docs/restart-button-tab.png)
 
-**本机当前状态（2026-12-18 复核，DSH 0.3.0-rc.3）**：`lib/main.js` 与 `lib/preload-app.cjs`
-长度与 rc.2 相同（1050174 / 145801 B），但 `main.js` 内容变了（sha256 `16a8072b…` → 补丁后
-`cb444240…`）；`preload-app.cjs` 仍与 rc.1 起逐字节相同。锚点全部原样命中，等长代价仍是 18 B / 9 B，
-编辑表无需改动。重建并 `apply` 后回读通过，`status` 报两个条目「已安装（= 载荷）」；
-rc.2 的旧备份已归档到 `backup/stale-0.3.0-rc.2-7196f87a0274-…`，新备份对应 rc.3。
+**本机当前状态（2026-12-27 复核，DSH 0.4.0-rc.1）**：两个文件都明显变大——
+`lib/main.js` 1050174 → **1108952 B**、`lib/preload-app.cjs` 145801 → **171673 B**。
+这一版自动重建**报出锚点没命中**（`去掉 applicationItems 里的开发块` 匹配 0 次），所以人工更新了编辑表
+（见下文「上游改动对补丁的影响」）。重建并 `apply` 后回读通过，`status` 报两个条目「已安装（= 载荷）」，
+填充 74 B / 36 B；rc.5 的旧备份已归档到 `backup/stale-0.3.0-rc.5-2166715e06e8-…`，新备份对应 rc.1。
 
 **从 v1.12.0 起不用再手动适配**：`apply` 发现仓库载荷的 `build.json` 构建标识与归档的
 `version+commit` 不一致时，会按归档里的官方条目自动重建载荷到 `.runtime\payload\<版本>\`
 再安装；恢复器「快速恢复」面板顶部也有「加入重启按钮」按钮。只有自动重建报出锚点没命中时，
 才需要按下面的「上游改动对补丁的影响」更新编辑表。
+
+（0.3.0-rc.4 / rc.5 两次更新都靠自动重建装回，没有改代码；0.4.0-rc.1 是 v2.0.0 人工适配的那次。）
 
 旧备份一律不能跨版本还原——见「升级流程」第 2 步，以及后面「应用更新后补丁消失」。
 
@@ -117,12 +119,12 @@ node lib\build-payload.cjs --write  :: 生成 payload\lib\{main.js,preload-app.c
   解包副本），所以「适配当前版本」就是一条命令：官方更新后跑 `--write` 即可，不存在「基线还停在
   上一版」的隐性错配。手工副本仍可用 `DSH_PATCH_SRC=<目录>` 指向（研究上游改动时用）。
   - 归档里如果已经是补丁内容，构建会**明确拒绝**并提示去安装或等官方更新，而不是拿自己的产物当源码。
-  - 当前基线是 **0.3.0-rc.3**：`main.js` 1050174 B（sha256 `16a8072b…`）、
-    `preload-app.cjs` 145801 B（sha256 `2e6c749e…`，与 rc.1、rc.2 相同）。
+  - 当前基线是 **0.4.0-rc.1**：`main.js` 1108952 B（sha256 `980a9c33…`）、
+    `preload-app.cjs` 171673 B（sha256 `e5e5ac29…`）。
 - 目标长度从 asar 头部实时读取，不写死；长度不符会直接报错中止。
-- 生成的载荷已通过 `node --check`；当前载荷（0.3.0-rc.3）sha256：
-  - `lib/main.js` → `cb444240e17f6fe3…`
-  - `lib/preload-app.cjs` → `dfff4ce24a5eb2a2…`
+- 生成的载荷已通过 `node --check`；当前载荷（0.4.0-rc.1）sha256：
+  - `lib/main.js` → `c3a2a43640f8a072…`
+  - `lib/preload-app.cjs` → `9b0a28ce90b84ad4…`
   - 每次重建都会变，以 `payload/build.json` 与 `state.json` 为准。
 
 ### 上游改动对补丁的影响（0.2.2-rc.2 起）
@@ -147,6 +149,27 @@ node lib\build-payload.cjs --write  :: 生成 payload\lib\{main.js,preload-app.c
 本次等长取舍量（0.3.0-rc.1）：`main.js` −993 B 注释、+1455 B 代码（含 −278 B 的开发块），
 剩 18 B 由填充注释吃下；`preload-app.cjs` −209 B 注释、+200 B 代码，剩 9 B 同样由填充注释补齐
 （都在 `MAX_PAD = 400` 以内）。
+
+**0.4.0-rc.1 的差异（v2.0.0 人工适配）**：这是第一次自动重建真的失败（锚点 0 次命中），上游改了三处：
+
+1. `applicationItems()` 的开发块里 `app.relaunch()` 变成
+   `app.relaunch({ args: relaunchArguments(process.argv) })`——重启应用时保留启动参数。
+   现在开发块有第三个候选 `MAIN_DEV_BLOCK_040`，插入的 `restartItems()` 里的「重启应用与 Host」
+   也改用同样的调用。
+2. `windowsMenu` 的弹窗分支从三元表达式改成 `if (name === "application") … else if (name === "terminal") …`
+   （Linux 终端菜单），白名单里也多了 `!(name === "terminal" && process.platform === "linux")`。
+   编辑表对这两条都保留新旧两种候选，并用 `to(from)` 按命中的候选生成对应的补丁写法。
+3. 桌面语言从 2 种（en/zh）变成 **8 种**（多了日、西、法、德、俄、葡）：新增的 `restartRecoveryMenu`
+   现在 8 种语言都补了文案；多出来的约 500 B 由一条新的纯文档注释精简
+   （`takeOverExitedLock`，−473 B）吸收。
+
+preload 侧：`syncWindowFullscreen` 的文档改成覆盖 Linux，`installWindowsMenu` 改名为
+`installCaptionMenu`（文档改为 workspace caption menubar）——两条精简编辑都加了新候选；
+`createButton("restart", 2)`、按钮文案、方向键循环、`buttons[1].textContent` 这些锚点未变。
+`writeFileAtomic` 的文档多了三行 `@param`，但原精简段仍逐字命中（替换后保留那三行）。
+
+本次等长取舍量（0.4.0-rc.1）：`main.js` −2151 B 注释（含 −319 B 开发块）、+2408 B 代码，剩 74 B
+由填充注释吃下；`preload-app.cjs` −236 B 注释、+200 B 代码，剩 36 B 由填充注释补齐。
 
 ### 有没有永久的办法？（结论：没有，但有「自动恢复」）
 

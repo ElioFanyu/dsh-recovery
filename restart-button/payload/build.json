@@ -1,20 +1,20 @@
 {
-  "builtAt": "2026-12-18T02:15:04.715Z",
+  "builtAt": "2026-12-27T06:31:58.479Z",
   "asar": "D:\\Dev Tools\\DeepSeek Harness\\resources\\app.asar",
   "source": "asar",
-  "build": "0.3.0-rc.3+4dc8703c334f",
+  "build": "0.4.0-rc.1+ffc697bec91f",
   "targets": [
     {
       "file": "main.js",
-      "bytes": 1050174,
-      "padding": 18,
-      "target": 1050174
+      "bytes": 1108952,
+      "padding": 74,
+      "target": 1108952
     },
     {
       "file": "preload-app.cjs",
-      "bytes": 145801,
-      "padding": 9,
-      "target": 145801
+      "bytes": 171673,
+      "padding": 36,
+      "target": 171673
     }
   ]
 }

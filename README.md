@@ -551,6 +551,29 @@ dsh-recovery/
 
 ## 版本记录
 
+### 2026-12-27 · v2.0.0 · 适配 DSH 0.4.0-rc.1
+
+- 版本号 `1.12.0` → **`2.0.0`**（`app/package.json` 与 `restart-button/lib/patch.cjs` 的 `TOOL_VERSION`；
+  `state.json` 的 `toolVersion` 同步）。适配 **0.4.0-rc.1**（`app.asar` 248395180 B，
+  `dshBuildCommit` `ffc697bec91f`）：`lib/main.js` 1050174 → **1108952 B**、
+  `lib/preload-app.cjs` 145801 → **171673 B**。
+- 这是 v1.12.0 的「更新后自动适配」**第一次真正报出锚点没命中**（`去掉 applicationItems 里的开发块`
+  匹配 0 次）——自动重建没有硬写，而是中止并指出是哪条锚点。人工更新编辑表后重建成功：
+  - 开发块里 `app.relaunch()` 改成 `app.relaunch({ args: relaunchArguments(process.argv) })`（新增候选）；
+  - `windowsMenu` 弹窗从三元改成 if/else-if，并新增 Linux `terminal` 分支；白名单与分支编辑都兼容新旧写法；
+  - 桌面语言从 2 种变成 **8 种**（日/西/法/德/俄/葡），`restartRecoveryMenu` 8 种语言全部补上文案；
+  - preload 的 `syncWindowFullscreen` 文档改写成覆盖 Linux，`installWindowsMenu` 改名 `installCaptionMenu`；
+  - 新增一条纯文档精简（`takeOverExitedLock`，−473 B）吸收多语言文案的字节。
+- 载荷填充 74 B / 36 B；已 `apply` 并回读校验（两个条目「已安装（= 载荷）」，头部 integrity 与
+  `node --check` 通过），rc.5 的旧备份归档到 `backup/stale-0.3.0-rc.5-2166715e06e8-…`。
+  **重启一次 DSH 后菜单出现「重启」**；恢复器「快速恢复」面板顶部的「重启按钮」卡会显示「待重启生效」并给
+  「重启 DSH 使其生效」。
+- 兼容性判定对新版本照常工作（从 `app.asar!/dsh-app-boot` 读得 `0.4.0-rc.1`）：当前 desktop Profile
+  45 个插件中 **12 个**声明范围不含 `0.4.0-rc.1`（多数是 `engines.dsh` 上界 `<0.4.0-0`），
+  仍会在插件行标「不兼容」并写明原因。
+- 自检：`--self-check` 0 issues（v2.0.0 / 0.4.0-rc.1）、`--verify` **182/182**、`--ui-check`
+  **0 issues / 11 张截图**、`node --test` **23/23**。docs 四张截图已刷新为 v2.0.0 界面。
+
 ### 2026-12-18 · v1.12.0 · 适配 DSH 0.3.0-rc.3；「加入重启按钮」放进快速恢复面板，更新后自动适配
 
 - 版本号 `1.11.1` → `1.12.0`。适配备 **0.3.0-rc.3**（`app.asar` 244850868 B，

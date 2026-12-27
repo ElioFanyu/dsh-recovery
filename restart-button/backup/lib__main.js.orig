@@ -1,17 +1,17 @@
 import { createRequire } from "node:module";
 import { BrowserWindow, Menu, Notification, Tray, WebContentsView, app, clipboard, dialog, ipcMain, nativeImage, nativeTheme, powerMonitor, protocol, session, sharedTexture, shell, systemPreferences } from "electron";
-import fs, { appendFileSync, closeSync, createReadStream, existsSync, fsyncSync, lstatSync, mkdirSync, openSync, readFile, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
+import fs, { appendFileSync, closeSync, constants, createReadStream, existsSync, fsyncSync, lstatSync, mkdirSync, openSync, readFile, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
 import path, { basename, delimiter, dirname, extname, isAbsolute, join, normalize, resolve, sep, win32 } from "node:path";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import fsPromises, { access, lstat, mkdir, mkdtemp, open, readFile as readFile$1, readdir, rename, rm, stat, unlink, writeFile } from "node:fs/promises";
+import fsPromises, { access, lstat, mkdir, mkdtemp, open, readFile as readFile$1, readdir, readlink, rename, rm, stat, symlink, unlink, writeFile } from "node:fs/promises";
 import timers, { setTimeout as setTimeout$1 } from "node:timers/promises";
-import { HarnessError } from "@deepseek-ai/dsh-error";
-import url, { fileURLToPath } from "node:url";
-import { cpus, homedir, totalmem, userInfo } from "node:os";
-import { inspect, promisify } from "node:util";
-import { gt, valid } from "semver";
+import { HarnessError, errorMessage } from "@deepseek-ai/dsh-error";
 import { Context, Service, ValidationError, composeError } from "@deepseek-ai/cordis";
 import { execFile, spawn } from "node:child_process";
+import { inspect, promisify } from "node:util";
+import url, { fileURLToPath } from "node:url";
+import { cpus, homedir, totalmem, userInfo } from "node:os";
+import { gt, valid } from "semver";
 import { Worker } from "node:worker_threads";
 import electronUpdater from "electron-updater";
 import { ElectronHttpExecutor } from "electron-updater/out/electronHttpExecutor.js";
@@ -1479,7 +1479,10 @@ const DESKTOP_IPC = {
 	nativeThemeSet: "dsh-desktop:native-theme-set",
 	windowFullscreen: "dsh-desktop:window-fullscreen",
 	windowsAppearance: "dsh-desktop:windows-appearance",
+	linuxMaximized: "dsh-desktop:linux-maximized",
+	linuxCaption: "dsh-desktop:linux-caption",
 	windowsMenu: "dsh-desktop:windows-menu",
+	terminalSelectAll: "dsh-desktop:terminal-select-all",
 	sharedTexture: "dsh-desktop:shared-texture",
 	sharedTextureImported: "dsh-desktop:shared-texture-imported",
 	sharedTextureReleased: "dsh-desktop:shared-texture-released"
@@ -1734,15 +1737,9 @@ function installFileActions(assertOwner, hostUrl = () => void 0) {
 //#endregion
 //#region ../../packages/util/atomic-write/lib/index.js
 /**
-* Atomic file replacement and writer coordination.
-* `writeFileAtomic` writes a random-suffix sibling with exclusive create and
-* the caller's permission bits, then renames it over the target, so readers
-* observe either the old or the new complete content and a replaced file ends
-* up with exactly the stated mode. `withFileLock` serializes cross-process
-* writers of one file through a `wx`-created `<file>.lock` sibling, so a
-* read-modify-write cycle can never resurrect a state another writer just
-* replaced; readers stay lock-free because the rename commit is atomic. A lock
-* whose recorded holder process no longer exists is taken over.
+* Publishes complete files by sibling rename. Hold the cross-process lock across the entire
+* read-modify-write operation to avoid lost updates. Readers need no lock.
+* @see [Coordinating writers](../README.md#coordinating-writers)
 * @module @deepseek-ai/dsh-atomic-write
 */
 const WINDOWS_TRANSIENT_RENAME_ERRORS = new Set([
@@ -7330,7 +7327,10 @@ function field(schema, value, name, path) {
 	};
 }
 function hasInvalidField(fields) {
-	return fields.allowTestAuthPopupWindow.kind === "invalid" || fields.channel.kind === "invalid" || fields.channelUnlocked.kind === "invalid";
+	return fields.linuxTrayEnabled.kind === "invalid" || fields.allowTestAuthPopupWindow.kind === "invalid" || fields.channel.kind === "invalid" || fields.channelUnlocked.kind === "invalid";
+}
+function needsInitialization(current) {
+	return !hasInvalidField(current.fields) && (current.document.version !== "1" || current.fields.channel.kind === "absent");
 }
 function migrateLegacyDocument(document) {
 	if (document.updates === void 0) return {
@@ -7411,6 +7411,7 @@ var DesktopSettingsFile = class {
 			kind: "ready",
 			document,
 			fields: {
+				linuxTrayEnabled: field(boolean(), document.linuxTrayEnabled, "linuxTrayEnabled", this.path),
 				allowTestAuthPopupWindow: field(preferencesSchema.shape.allowTestAuthPopupWindow, document.updates?.allowTestAuthPopupWindow, "allowTestAuthPopupWindow", this.path),
 				channel: field(preferencesSchema.shape.channel, document.updates?.channel, "channel", this.path),
 				channelUnlocked: field(preferencesSchema.shape.channelUnlocked, document.updates?.channelUnlocked, "channelUnlocked", this.path)
@@ -7421,14 +7422,18 @@ var DesktopSettingsFile = class {
 	* Explicit startup initialization: creates version 1 defaults when missing and migrates valid
 	* unversioned documents to version 1 by resetting legacy nightly preferences to stable.
 	* Invalid documents or files with invalid fields are never rewritten.
+	* @param defaultChannel - Package channel to persist only when no channel is present.
 	* @returns Current file state after creation or migration, or a structured failure.
 	*/
-	async initialize() {
+	async initialize(defaultChannel = "stable") {
 		const current = await this.read();
 		if (current.kind === "error") return current;
-		if (current.kind === "ready" && (current.document.version === "1" || hasInvalidField(current.fields))) return current;
+		if (current.kind === "ready" && !needsInitialization(current)) return current;
 		try {
-			return await this.mutate({ kind: "initialize" });
+			return await this.mutate({
+				kind: "initialize",
+				defaultChannel
+			});
 		} catch (error) {
 			if (!(error instanceof DesktopSettingsFileError)) throw error;
 			return {
@@ -7465,8 +7470,15 @@ var DesktopSettingsFile = class {
 				if (current.kind === "error") throw current.error;
 				if (request.kind === "initialize") {
 					if (current.kind === "ready") {
-						if (current.document.version === "1" || hasInvalidField(current.fields)) return current;
-						const next = migrateLegacyDocument(current.document);
+						if (!needsInitialization(current)) return current;
+						const document = current.document.version === "1" ? current.document : migrateLegacyDocument(current.document);
+						const next = current.fields.channel.kind === "absent" ? {
+							...document,
+							updates: {
+								...document.updates,
+								channel: request.defaultChannel
+							}
+						} : document;
 						const raw = `${JSON.stringify(next, null, 2)}\n`;
 						effect = "unknown";
 						await writeFileAtomic(this.path, raw, { mode: 384 });
@@ -7475,7 +7487,10 @@ var DesktopSettingsFile = class {
 					}
 					const next = {
 						version: "1",
-						updates: { allowTestAuthPopupWindow: false }
+						updates: {
+							allowTestAuthPopupWindow: false,
+							channel: request.defaultChannel
+						}
 					};
 					const raw = `${JSON.stringify(next, null, 2)}\n`;
 					effect = "unknown";
@@ -7636,6 +7651,176 @@ var DesktopUpdateSettings = class {
 		}
 	}
 };
+[...Object.values({
+	httpProxy: ["http_proxy", "HTTP_PROXY"],
+	httpsProxy: ["https_proxy", "HTTPS_PROXY"],
+	noProxy: ["no_proxy", "NO_PROXY"]
+}).flat()];
+new Set(["http:", "https:"]);
+/** One IPv4 octet, so a loopback match cannot accept `127.999.1.1`. */
+const OCTET = "(?:25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)";
+new RegExp(`^127\\.${OCTET}\\.${OCTET}\\.${OCTET}$`);
+/**
+* The proxy environment a spawned child needs.
+*
+* A child inherits the parent environment, which this process rewrote to its own resolved policy.
+* Handing that normalization straight through would replace values the user set for other tools, so
+* each proxy name the user exported is restored to what they wrote: a SOCKS proxy `curl` uses is
+* not swapped for the HTTP one this package fell back to for that scheme.
+*
+* A scheme the user named in neither casing carries the resolved value instead of being removed.
+* Without that the child's routing silently diverges from its parent's: `NODE_USE_ENV_PROXY` does
+* not read `ALL_PROXY`, so a child of a parent that resolved its proxy from that name would connect
+* directly while the parent proxies.
+*
+* The bypass list is always the resolved one. It only ever adds the loopback entries to what
+* the user wrote, so nothing is lost, and the child stops sending its own localhost traffic to a
+* proxy that cannot route it.
+*
+* The flag reaches only Node 22.21+ and 24+; an older runtime keeps that child direct. Such a child
+* also matches bypass entries with Node's own `NO_PROXY` rules, which differ from this package's in
+* their separators and IPv4-range support. Non-Node children (curl, git, pnpm) ignore the flag and
+* read the variables themselves.
+*
+* The flag is withheld when a proxy value the child receives is one this package refused. Node
+* parses `HTTP_PROXY` and `HTTPS_PROXY` under that flag before running the program, and exits on a
+* scheme other than `http:` or `https:` — so a SOCKS value kept for `curl` would stop every Node
+* child from starting. Without the flag such a child connects directly, as this process already
+* reported for that scheme, and `curl` still reads the value it was kept for.
+*
+* Only pass this environment to trusted child processes. Proxy URLs may contain credentials.
+*
+* @returns names to apply to the child environment, where `undefined` means remove, or an empty
+*   object when no proxy is active.
+*/
+function proxyEnvironmentForChild() {
+	return {};
+}
+//#endregion
+//#region ../../packages/subprocess/subprocess/lib/index.js
+/**
+* Service Definition for the subprocess capability seam (`ctx.subprocess`): execution-world executable lookup,
+* fully specified provider-managed process ranges with raw or
+* collected stdio, and one terminal-process primitive. Command defaulting,
+* shell semantics, deadlines, protocol framing, terminal readiness, and
+* presentation belong to consumers. The local implementation lives in
+* `@deepseek-ai/dsh-subprocess-local`.
+* @module @deepseek-ai/dsh-subprocess
+*/
+/**
+* Credential-shaped environment names are NOT forwarded to children (the
+* harness's own `DEEPSEEK_API_KEY`/secrets must not leak into a spawned
+* process implicitly). One heuristic for every in-repo spawner; a
+* deliberately supplied entry survives because explicit env layers merge
+* after the scrub.
+*/
+const SENSITIVE_ENV_PATTERN = /KEY|PASSWORD|SECRET|TOKEN/i;
+/**
+* The ambient parent environment minus credential-shaped names and minus all
+* `DSH_*` names — the canonical base every harness child starts from. `PATH`,
+* `HOME`, locale, and proxy variables survive, so child CLIs run normally;
+* harness identity never leaks implicitly (a deliberately forwarded
+* credential or current `DSH_*` fact goes through the spec's explicit `env`,
+* which merges after this scrub). Both scrubs match case-insensitively:
+* Windows environment names are case-insensitive, so a parent `dsh_*` entry
+* would otherwise survive and read back as `$env:DSH_*` in the child;
+* deliberate lowercase `dsh_*` names on POSIX are implausible. Exported as a plain function so spawners
+* that cannot route through the service (node-pty backends, SDK-managed
+* transports) share the one scrub definition.
+*
+* When a proxy is active the result also carries the resolved proxy names and the flag a child Node
+* needs to honor them, so a child inherits the same routing as its parent.
+* @returns a fresh environment object safe to hand to a child spawn.
+*/
+function scrubbedParentEnv() {
+	const env = {};
+	for (const [key, value] of Object.entries(process.env)) if (value !== void 0 && !SENSITIVE_ENV_PATTERN.test(key) && !key.toUpperCase().startsWith("DSH_")) env[key] = value;
+	for (const [name, value] of Object.entries(proxyEnvironmentForChild())) if (value === void 0) Reflect.deleteProperty(env, name);
+	else env[name] = value;
+	return env;
+}
+//#endregion
+//#region lib/types/linux-appimage-entry.js
+/** Per-user freedesktop integration for a directly launched AppImage. */
+const owned = "X-DeepSeek-Harness-Managed=true";
+/**
+* Point the per-user launch symlink at the running AppImage and refresh GIO's list of URI handlers.
+* @param dataHome - absolute XDG user data directory.
+* @param image - absolute path to the launched AppImage.
+* @param resources - mounted Electron resources directory containing the brand PNG.
+* @param refresh - rebuild the standard MIME index for this applications directory.
+*/
+async function installLinuxAppImageEntry(dataHome, image, resources, refresh = async (directory) => {
+	await promisify(execFile)("update-desktop-database", [directory], {
+		env: scrubbedParentEnv(),
+		timeout: 1e4
+	});
+}) {
+	const launch = await updateLaunch(dataHome, image);
+	const entry = join(dataHome, "applications", "deepseek-harness.desktop");
+	const info = await lstat(entry).catch((error) => {
+		if (error instanceof Error && "code" in error && error.code === "ENOENT") return void 0;
+		throw error;
+	});
+	if (info && !info.isFile()) return;
+	const previous = info ? await readFile$1(entry, "utf8") : void 0;
+	if (previous !== void 0 && !previous.split("\n").includes(owned)) return;
+	const execLine = `Exec=/usr/bin/env -- "${launch.replace(/["$`\\]/gu, "\\$&").replaceAll("\\", "\\\\").replaceAll("%", "%%")}" %u`;
+	const template = await readFile$1(join(resources, "..", "deepseek-harness.desktop"), "utf8");
+	if (!/^Exec=.+$/mu.test(template)) throw new Error("AppImage desktop entry is missing Exec");
+	const iconPath = join(dataHome, "pixmaps/deepseek-harness.png");
+	const iconValue = iconPath.replaceAll("\\", "\\\\").replaceAll("\n", "\\n").replaceAll("\r", "\\r").replaceAll("	", "\\t");
+	const content = template.replace(/^Icon=.+$/mu, () => `Icon=${iconValue}`).replace(/^Exec=.+$/mu, () => `${execLine}\n${owned}`);
+	await writeFileAtomic(iconPath, await readFile$1(join(resources, "icon.png")), { mode: 420 });
+	if (previous !== content) await writeFileAtomic(entry, content, { mode: 420 });
+	await refresh(dirname(entry));
+}
+async function updateLaunch(dataHome, image) {
+	if (!isAbsolute(image) || /[\r\n\0]/u.test(image)) throw new TypeError("Invalid AppImage path for desktop registration");
+	const launch = join(dataHome, "deepseek-harness", "launch");
+	if (!isAbsolute(dataHome) || /[\r\n\0]/u.test(dataHome)) throw new TypeError("Invalid XDG data path for desktop registration");
+	await mkdir(dirname(launch), { recursive: true });
+	try {
+		await symlink(image, launch);
+	} catch (error) {
+		if (!(error instanceof Error && "code" in error && error.code === "EEXIST")) throw error;
+		if (await readlink(launch) !== image) {
+			const temporary = `${launch}.${randomUUID()}`;
+			await symlink(image, temporary);
+			try {
+				await rename(temporary, launch);
+			} catch (renameError) {
+				await unlink(temporary);
+				throw renameError;
+			}
+		}
+	}
+	return launch;
+}
+/**
+* Adopt a same-build move only after the original path disappears. The updater reads APPIMAGE
+* again at install time, even when the download finished before the move.
+* @param dataHome - Private launcher data root.
+* @param version - Full build version of the running instance.
+* @param data - Untrusted second-instance payload.
+* @param environment - Main process environment shared with the updater and command worker.
+*/
+async function adoptMovedAppImage(dataHome, version, data, environment) {
+	const current = environment.APPIMAGE;
+	if (!current || !isAbsolute(current) || !data || typeof data !== "object" || !("appVersion" in data) || data.appVersion !== version || !("appImagePath" in data)) return;
+	const image = data.appImagePath;
+	if (typeof image !== "string" || image === current || !isAbsolute(image) || /[\r\n\0]/u.test(image)) return;
+	try {
+		await lstat(current);
+		return;
+	} catch (error) {
+		if (error.code !== "ENOENT") throw error;
+	}
+	if (!(await lstat(image)).isFile()) return;
+	await access(image, constants.X_OK);
+	await updateLaunch(dataHome, image);
+	environment.APPIMAGE = image;
+}
 //#endregion
 //#region ../../packages/util/home-paths/lib/index.js
 /**
@@ -8224,10 +8409,19 @@ var EntryGroup = class {
 	}
 };
 EntryGroup.key, Service.init;
-var __rewriteRelativeImportExtension$1 = function(path, preserveJsx) {
-	if (typeof path === "string" && /^\.\.?\//.test(path)) return path.replace(/\.(tsx)$|((?:\.d)?)((?:\.[^./]+?)?)\.([cm]?)ts$/i, function(m, tsx, d, ext, cm) {
-		return tsx ? preserveJsx ? ".jsx" : ".js" : d && (!ext || !cm) ? m : d + ext + "." + cm.toLowerCase() + "js";
-	});
+var __rewriteRelativeImportExtension$1 = function(path, preserveJsx, extraExtensions, ignoreCase) {
+	if (typeof path === "string" && /^\.\.?\//.test(path)) {
+		if (extraExtensions) for (var extension in extraExtensions) {
+			var suffix = path.slice(-extension.length);
+			if (suffix === extension || ignoreCase && suffix.toLowerCase() === extension.toLowerCase()) {
+				var output = extraExtensions[extension];
+				return output === extension ? path : path.slice(0, -extension.length) + output;
+			}
+		}
+		return path.replace(/\.(tsx)$|((?:\.d)?)((?:\.[^./]+?)?)\.([cm]?)ts$/i, function(m, tsx, d, ext, cm) {
+			return tsx ? preserveJsx ? ".jsx" : ".js" : d && (!ext || !cm) ? m : d + ext + "." + cm.toLowerCase() + "js";
+		});
+	}
 	return path;
 };
 const HELPER_FILES = {
@@ -8307,10 +8501,19 @@ async function createResolve(baseUrl) {
 	if (!resolve) delete cache[scope];
 	return resolve;
 }
-var __rewriteRelativeImportExtension = function(path, preserveJsx) {
-	if (typeof path === "string" && /^\.\.?\//.test(path)) return path.replace(/\.(tsx)$|((?:\.d)?)((?:\.[^./]+?)?)\.([cm]?)ts$/i, function(m, tsx, d, ext, cm) {
-		return tsx ? preserveJsx ? ".jsx" : ".js" : d && (!ext || !cm) ? m : d + ext + "." + cm.toLowerCase() + "js";
-	});
+var __rewriteRelativeImportExtension = function(path, preserveJsx, extraExtensions, ignoreCase) {
+	if (typeof path === "string" && /^\.\.?\//.test(path)) {
+		if (extraExtensions) for (var extension in extraExtensions) {
+			var suffix = path.slice(-extension.length);
+			if (suffix === extension || ignoreCase && suffix.toLowerCase() === extension.toLowerCase()) {
+				var output = extraExtensions[extension];
+				return output === extension ? path : path.slice(0, -extension.length) + output;
+			}
+		}
+		return path.replace(/\.(tsx)$|((?:\.d)?)((?:\.[^./]+?)?)\.([cm]?)ts$/i, function(m, tsx, d, ext, cm) {
+			return tsx ? preserveJsx ? ".jsx" : ".js" : d && (!ext || !cm) ? m : d + ext + "." + cm.toLowerCase() + "js";
+		});
+	}
 	return path;
 };
 const driveLetter$1 = /^[A-Za-z]:[\\/]/;
@@ -8555,7 +8758,7 @@ var EntryTree = class EntryTree {
 function isSchemastery(schema) {
 	return schema?.["~standard"].vendor === "schemastery";
 }
-function isRecord(value) {
+function isRecord$1(value) {
 	if (!value || typeof value !== "object" || isJsExpr(value)) return false;
 	const prototype = Object.getPrototypeOf(value);
 	return prototype === Object.prototype || prototype === null;
@@ -8565,7 +8768,7 @@ function equal(a, b, schema, ancestors) {
 	if (schema?.type !== "object" || !schema.dict || ancestors.has(schema)) return deepEqual$1(a, b, true);
 	const left = a ?? schema.meta?.default;
 	const right = b ?? schema.meta?.default;
-	if (!isRecord(left) || !isRecord(right)) return deepEqual$1(left, right, true);
+	if (!isRecord$1(left) || !isRecord$1(right)) return deepEqual$1(left, right, true);
 	const { dict } = schema;
 	ancestors.add(schema);
 	try {
@@ -16049,7 +16252,7 @@ function workspaceFile(overrides = {}) {
 	if (entries.length === 0) return `packages:\n  - .\n\n${WORKSPACE_SETTINGS}`;
 	const coreBuildSpec = overrides[CORE_BUILD_PACKAGE];
 	const coreBuildKey = coreBuildSpec === void 0 ? CORE_BUILD_PACKAGE : `${CORE_BUILD_PACKAGE}@${coreBuildSpec.replace("file:./", "file:")}`;
-	return `packages:\n  - .\n\n${overrideSection}${WORKSPACE_SETTINGS}allowBuilds:\n  node-pty: true\n  koffi: true\n  fs-ext: true\n  ${JSON.stringify(coreBuildKey)}: true\n  '@google/genai': false\n  protobufjs: false\n  node-addon-require-builtin: false\n`;
+	return `packages:\n  - .\n\n${overrideSection}${WORKSPACE_SETTINGS}allowBuilds:\n  node-pty: true\n  koffi: false\n  fs-ext: true\n  ${JSON.stringify(coreBuildKey)}: true\n  '@google/genai': false\n  protobufjs: false\n  node-addon-require-builtin: false\n`;
 }
 function migrateProfileSettings(projectDir) {
 	const path = join(projectDir, "pnpm-workspace.yaml");
@@ -17795,6 +17998,162 @@ function parsePluginOperationRecord(value) {
 	return parsed.success ? parsed.data : void 0;
 }
 //#endregion
+//#region ../../packages/credentials/credentials-local/lib/types/document-recovery.js
+/**
+* Failure identity and recovery for a credentials document this build rejects.
+*
+* The module imports neither Cordis nor the provider, so an application's
+* launcher process can identify the failure and move the document aside
+* without loading the plugin that raised it.
+* @module @deepseek-ai/dsh-credentials-local/document-recovery
+*/
+/** Appended to every rejection: the two ways to get a working store back. */
+const RECOVERY_ADVICE = "Fix the file, or rename it to start with no saved credentials; sign-ins and API keys then need to be set up again.";
+/**
+* What an entry name must match to be shown after a process boundary. The patterns repeat the reference
+* and record-key grammars of `@deepseek-ai/dsh-credentials`, which this module cannot import without
+* loading Cordis; a string outside them may be a secret written where a name belongs.
+*/
+const ENTRY_NAME_PATTERNS = {
+	refs: /^[A-Za-z_][A-Za-z0-9_]*$/,
+	records: /^[a-z][a-z0-9-]*\/[a-z][a-z0-9-]*$/
+};
+/** Longest document path accepted from another process. */
+const MAX_FAILURE_PATH_CHARS = 4096;
+/** Typed credentials document failure; `code` is one of {@link CREDENTIALS_DOCUMENT_ERROR_CODES}. */
+var CredentialsDocumentError = class extends HarnessError {
+	code;
+	/** Absolute path of the document. */
+	path;
+	/** The rejection reason; present exactly when `code` is `CREDENTIALS_DOCUMENT_INVALID`. */
+	issue;
+	constructor(message, code, details, options) {
+		super(message, code, options);
+		this.name = "CredentialsDocumentError";
+		this.code = code;
+		this.path = details.path;
+		this.issue = details.issue;
+	}
+};
+/**
+* Build the rejection for a document this build cannot read. The caller keeps
+* document text out of `issue` and `description` unless it is an admitted
+* reference name or record key.
+* @param path - absolute path of the document.
+* @param issue - the rejection reason.
+* @param description - what is wrong, in English, ending without recovery advice.
+* @param cause - the lower-level validation error, when another package raised it.
+* @returns the error to throw; its message ends with the recovery advice.
+*/
+function invalidCredentialsDocument(path, issue, description, cause) {
+	return new CredentialsDocumentError(`${description}\n${RECOVERY_ADVICE}`, "CREDENTIALS_DOCUMENT_INVALID", {
+		path,
+		issue
+	}, cause === void 0 ? void 0 : { cause });
+}
+function isRecord(value) {
+	return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+function isPosition(value) {
+	return value === void 0 || Number.isSafeInteger(value) && value > 0;
+}
+function parseIssue(value) {
+	if (!isRecord(value)) return void 0;
+	switch (value["kind"]) {
+		case "syntax": {
+			const { line, column } = value;
+			if (!isPosition(line) || !isPosition(column)) return void 0;
+			return {
+				kind: "syntax",
+				...line === void 0 ? {} : { line },
+				...column === void 0 ? {} : { column }
+			};
+		}
+		case "version": return { kind: "version" };
+		case "entry": {
+			const { section, key, line, column } = value;
+			if (section !== "refs" && section !== "records" || !isPosition(line) || !isPosition(column)) return void 0;
+			return {
+				kind: "entry",
+				section,
+				...typeof key === "string" && key.length <= 128 && ENTRY_NAME_PATTERNS[section].test(key) ? { key } : {},
+				...line === void 0 ? {} : { line },
+				...column === void 0 ? {} : { column }
+			};
+		}
+		case "content": return { kind: "content" };
+		default: return;
+	}
+}
+/**
+* Validate a {@link CredentialsDocumentFailure} received from another process.
+* @param value - the received value.
+* @returns the failure with only its declared fields, or `undefined` when the value is not one.
+*   An entry name that is too long or outside its section's grammar is left out.
+*/
+function parseCredentialsDocumentFailure(value) {
+	if (!isRecord(value)) return void 0;
+	const { path } = value;
+	if (typeof path !== "string" || path.length === 0 || path.length > MAX_FAILURE_PATH_CHARS) return void 0;
+	const issue = parseIssue(value["issue"]);
+	return issue === void 0 ? void 0 : {
+		path,
+		issue
+	};
+}
+/**
+* Find a rejected credentials document among an error's causes and aggregated
+* errors. The error is matched by `name` and `code` rather than by class: the
+* provider that raised it may be loaded from another copy of this package.
+* @param error - a startup failure or any error wrapping one.
+* @returns the first rejected document found, as {@link parseCredentialsDocumentFailure} admits it.
+*/
+function credentialsDocumentFailureOf(error) {
+	const seen = /* @__PURE__ */ new Set();
+	function visit(value) {
+		if (!(value instanceof Error) || seen.has(value)) return void 0;
+		seen.add(value);
+		if (value.name === "CredentialsDocumentError" && "code" in value && value.code === "CREDENTIALS_DOCUMENT_INVALID") {
+			const failure = parseCredentialsDocumentFailure({
+				path: "path" in value ? value.path : void 0,
+				issue: "issue" in value ? value.issue : void 0
+			});
+			if (failure !== void 0) return failure;
+		}
+		const nested = visit(value.cause);
+		if (nested !== void 0) return nested;
+		if (value instanceof AggregateError) for (const item of value.errors) {
+			const found = visit(item);
+			if (found !== void 0) return found;
+		}
+	}
+	return visit(error);
+}
+/**
+* Move a credentials document aside so the next start finds an empty store.
+* The document is renamed in its directory under the document's writer lock;
+* its content and permission bits are unchanged and nothing is deleted. The
+* caller must have stopped the provider that reads the document: a running
+* provider would publish the empty store at once.
+* @param path - absolute path of the document.
+* @returns the backup path, `<path>.bak-<Unix milliseconds>` with an ordinal suffix on collision, or `undefined` when no document exists.
+* @throws {CredentialsDocumentError} `CREDENTIALS_DOCUMENT_RESET_FAILED` when the document could not be moved; it is still at `path`.
+*/
+async function resetCredentialsDocument(path) {
+	try {
+		return await withFileLock(path, async () => {
+			if (!existsSync(path)) return void 0;
+			const base = `${path}.bak-${String(Date.now())}`;
+			let backup = base;
+			for (let ordinal = 1; existsSync(backup); ordinal++) backup = `${base}-${String(ordinal)}`;
+			await rename(path, backup);
+			return backup;
+		});
+	} catch (error) {
+		throw new CredentialsDocumentError(`credentials-local: could not move ${path} aside: ${errorMessage(error)}`, "CREDENTIALS_DOCUMENT_RESET_FAILED", { path }, { cause: error });
+	}
+}
+//#endregion
 //#region lib/types/host-process.js
 /** Electron Node-mode child lifecycle for the shared Web application. */
 /** Quit inspection deadline; a slower Host counts as unknown work and the shell asks before quitting. */
@@ -17843,7 +18202,7 @@ function isDesktopHostEvent(message) {
 			}
 		}
 		case "fatal": return typeof candidate.message === "string" && (candidate.diagnostic === void 0 || typeof candidate.diagnostic === "string");
-		case "update-tasks": return Number.isSafeInteger(candidate.requestId) && typeof candidate.active === "boolean" && (candidate.error === void 0 || typeof candidate.error === "string");
+		case "update-tasks": return Number.isSafeInteger(candidate.requestId) && (candidate.work === null || candidate.work === "session" || candidate.work === "background") && (candidate.error === void 0 || typeof candidate.error === "string");
 		case "file-drag-resource": {
 			const resource = candidate.resource;
 			return Number.isSafeInteger(candidate.requestId) && (candidate.error === void 0 || typeof candidate.error === "string") && (resource === null || typeof resource === "object" && "path" in resource && typeof resource.path === "string" && "sha256" in resource && typeof resource.sha256 === "string" && /^[a-f0-9]{64}$/u.test(resource.sha256) && "size" in resource && typeof resource.size === "number" && Number.isSafeInteger(resource.size) && resource.size >= 0);
@@ -18000,8 +18359,12 @@ var DesktopHostProcess = class {
 			else if (message.type === "platform-session") this.options.onPlatformSession?.(message.session);
 			else if (message.type === "shutdown-complete") if (this.stopping) this.shutdownCompleted = true;
 			else this.fail(/* @__PURE__ */ new Error("dsh desktop host acknowledged an unrequested shutdown"));
-			else if (message.type === "fatal") this.fail(new DesktopHostFatalError(message.message, message.diagnostic));
-			else {
+			else if (message.type === "fatal") {
+				const error = new DesktopHostFatalError(message.message, message.diagnostic);
+				const rejected = parseCredentialsDocumentFailure(message.credentialsDocument);
+				if (rejected !== void 0) error.cause = invalidCredentialsDocument(rejected.path, rejected.issue, `credentials-local: the Host rejected the document at ${rejected.path}`);
+				this.fail(error);
+			} else {
 				const request = this.controlRequests.get(message.requestId);
 				if (message.error === void 0) request?.resolve(message);
 				else request?.reject(new Error(message.error));
@@ -18023,8 +18386,7 @@ var DesktopHostProcess = class {
 	/**
 	* Inspect active work or lock request admission for update handoff.
 	* @param action - Read-only inspection, admission lock, or recovery unlock.
-	* @returns Whether live tasks would be affected. Locking drains admitted API requests before inspecting tasks;
-	* an unanswered drain fails at the control-request deadline without authorizing installation.
+	* @returns Affected work or null when idle. Locking waits briefly for admitted requests before inspection.
 	*/
 	async updateTasks(action) {
 		const response = await this.control({
@@ -18032,7 +18394,7 @@ var DesktopHostProcess = class {
 			action
 		}, 1e4, "desktop update: task inspection timed out", "desktop update");
 		if (response.type !== "update-tasks") throw new Error("desktop update: Host answered with a different control response");
-		return response.active;
+		return response.work;
 	}
 	/**
 	* Ask the Host what quitting now would interrupt.
@@ -18212,7 +18574,7 @@ function platformWireLocale(locale) {
 * @throws Error when the build carries no client version, instead of reporting a guessed one.
 */
 function desktopClientVersion() {
-	return "0.3.0-rc.3";
+	return "0.4.0-rc.1";
 }
 /**
 * Sample the Desktop client identity for one Platform request.
@@ -19062,25 +19424,32 @@ function collect(fields, name, read) {
 const en = {
 	cliCommandMenu: "Manage dsh Command…",
 	cliCommandTitle: "Manage dsh Command",
-	cliCommandLocation: "Desktop command: {path}",
+	cliCommandAppImage: "AppImage: {path}\n\nIf you move or rename the AppImage, launch it once from its new location.",
+	cliCommandImageConflict: "Cannot install the dsh command",
+	cliCommandMoveImage: "The AppImage is at ~/.local/bin/dsh. Move or rename it, then reopen the app.",
+	cliCommandRegistration: "The app launcher is unavailable.",
+	cliCommandRestoreEntry: "Restart the app and try again.",
+	cliCommandEntryOccupied: "The launcher path is occupied. Check {path}.",
+	cliCommandPathHint: "If dsh is not found, add ~/.local/bin to PATH.",
+	cliCommandLocation: "Install location: {path}",
 	cliCommandSelected: "Current dsh command: {path}",
 	cliCommandTarget: "Current launcher target: {path}",
-	cliCommandShadowed: "Another dsh takes precedence. Remove or reorder that installation to use the Desktop command by default. You can also run the Desktop command by its full path.",
+	cliCommandShadowed: "Another dsh takes precedence. Adjust your PATH or use the full installation path shown above.",
 	cliCommandSelectionUnknown: "Your shell command could not be verified. An alias or another dsh installation may take precedence.",
-	cliCommandInstalled: "The Desktop command is installed.",
-	cliCommandNotInstalled: "Add the Desktop command to your terminal.",
-	cliCommandBroken: "The Desktop command needs repair.",
+	cliCommandInstalled: "The dsh command is installed.",
+	cliCommandNotInstalled: "Add the dsh command to your terminal.",
+	cliCommandBroken: "The dsh command needs repair.",
 	cliCommandInstall: "Install",
 	cliCommandRepair: "Repair",
 	cliCommandRemove: "Remove",
 	cliCommandClose: "Close",
-	cliCommandSwitch: "Continue with the Desktop command?",
+	cliCommandSwitch: "Switch to the dsh command included with this app?",
 	cliCommandPreserve: "An existing command will be preserved. Other installations and shell startup files will not be changed.",
 	cliCommandContinue: "Continue",
 	cliCommandInstallApp: "Install Desktop in your Applications folder before managing the dsh command.",
 	cliCommandUpdating: "An update is being installed. Manage the command after installation finishes.",
 	cliCommandNewTerminal: "Open a new terminal and run dsh --version.",
-	cliCommandRemoved: "Desktop command registration removed.",
+	cliCommandRemoved: "dsh command registration removed.",
 	cliCommandPreviousRestored: "The previous launcher has been restored.",
 	cliCommandOtherKept: "Other command installations have been left in place.",
 	cliCommandBackupKept: "A previous launcher is preserved at: {path}",
@@ -19089,6 +19458,9 @@ const en = {
 	cliCommandFailed: "The command could not be updated. Check that the application is installed and the destination is writable, then retry.",
 	application: "Application",
 	fileMenu: "File",
+	minimizeWindow: "Minimize",
+	toggleMaximize: "Maximize or restore",
+	closeWindow: "Close",
 	closePage: "Close Page or Window",
 	aboutMenu: "About DeepSeek Harness",
 	settingsMenu: "Settings…",
@@ -19133,6 +19505,23 @@ const en = {
 	restartApplication: "Restart",
 	recoveryOperationFailed: "The recovery operation failed",
 	disableThirdPartyPlugins: "Disable third-party plugins, back up profile patch, and restart",
+	credentialsInvalidSummary: "The saved credentials file is invalid, so the application cannot start.",
+	credentialsFile: "File: {path}",
+	credentialsReason: "Reason: {reason}",
+	credentialsReasonSyntax: "syntax error near line {line}, column {column}",
+	credentialsReasonVersion: "the file version is not one this application reads; a newer version may have written it",
+	credentialsReasonEntry: "the entry {key} under {section} is not valid",
+	credentialsReasonEntryAt: "the name of the entry at line {line} under {section} is not valid",
+	credentialsReasonContent: "the content is not in the credentials file format",
+	credentialsRecoveryAdvice: "Reset credentials and set them up again, or exit, fix the file, and open the application again. Your tasks are not affected.",
+	showCredentialsFile: "Show credentials file",
+	credentialsRevealFailed: "The file location could not be opened. Use the path below to find the file.",
+	resetCredentials: "Reset and restart",
+	resetCredentialsTitle: "Reset credentials",
+	resetCredentialsQuestion: "Reset saved credentials and restart?",
+	resetCredentialsDetail: "The current file is renamed to a backup whose name starts with {name}.bak- and kept in the same folder. Nothing is deleted.\n\nAfter the restart, sign in again and re-enter the API key for each model provider.\n\nTasks, sessions, and other settings are not affected.",
+	resetCredentialsConfirm: "Confirm",
+	retryCredentialsReset: "Retry",
 	welcomeTitle: "DeepSeek Harness",
 	welcomeBrand: "DeepSeek Harness",
 	welcomeTaglineBefore: "Welcome to ",
@@ -19160,6 +19549,7 @@ const en = {
 	welcomeKeyLater: "Set up later",
 	welcomeKeyBack: "Back to sign in",
 	welcomeSessionExpired: "You have signed out of your account, please log in again.",
+	welcomeCredentialsReset: "Credentials were reset. Sign in or add an API key to continue.",
 	welcomeKeyBlank: "Enter an API key.",
 	welcomeKeyInvalid: "Enter the API key itself, without quotes, spaces, or an environment-variable assignment.",
 	welcomeKeyFailed: "Could not save the API key. Please try again.",
@@ -19204,10 +19594,12 @@ const en = {
 	updateVerifying: "Verifying update files…",
 	updateInstalling: "Preparing to restart…",
 	updateRetry: "Retry update",
-	updateActiveTasks: "Tasks are still in progress",
-	updateActiveTasksDetail: "Updating will stop the tasks in progress and restart the app. Continue?",
-	updateStopTasks: "Stop tasks and update",
-	updateTasksChanged: "New tasks have started. Confirm again to stop the tasks and update.",
+	updateActiveTasks: "Sessions in progress",
+	updateActiveTasksDetail: "Updating will interrupt ongoing sessions and restart the app. Continue?",
+	updateStopTasks: "Interrupt sessions and update",
+	updateBackgroundTasks: "Background tasks still running",
+	updateBackgroundTasksDetail: "Updating will stop background tasks and restart the app. Continue?",
+	updateContinue: "Continue update",
 	updateTasksUnavailable: "Task status is unavailable. Try updating again when the workspace is ready.",
 	updateFullscreenTimeout: "Could not exit fullscreen. Exit fullscreen, then retry the update.",
 	updateStopFailed: "Could not safely stop the tasks. The update has not been installed. Please try again later.",
@@ -19256,25 +19648,32 @@ const dictionaries = {
 	zh: {
 		cliCommandMenu: "管理 dsh 命令…",
 		cliCommandTitle: "管理 dsh 命令",
-		cliCommandLocation: "Desktop 命令：{path}",
+		cliCommandAppImage: "AppImage：{path}\n\n移动或重命名 AppImage 后，请从新位置启动一次应用。",
+		cliCommandImageConflict: "无法安装 dsh 命令",
+		cliCommandMoveImage: "当前 AppImage 占用了命令的安装位置 ~/.local/bin/dsh。请将 AppImage 移至其他位置或重命名，然后重新打开应用。",
+		cliCommandRegistration: "应用启动入口不可用，无法安装或修复 dsh 命令。",
+		cliCommandRestoreEntry: "请重新启动应用后重试。",
+		cliCommandEntryOccupied: "启动入口被占用，请检查 {path}。",
+		cliCommandPathHint: "如果找不到 dsh，请将 ~/.local/bin 加入 PATH。",
+		cliCommandLocation: "安装位置：{path}",
 		cliCommandSelected: "当前 dsh 命令：{path}",
 		cliCommandTarget: "当前启动器目标：{path}",
-		cliCommandShadowed: "另一个 dsh 的优先级更高。请移除或调整该安装的顺序，以默认使用 Desktop 命令；也可以通过完整路径运行 Desktop 命令。",
+		cliCommandShadowed: "另一个 dsh 的优先级更高。请调整 PATH 顺序，或使用上方安装位置的完整路径运行。",
 		cliCommandSelectionUnknown: "无法确认 shell 中的命令。别名或另一个 dsh 安装可能具有更高优先级。",
-		cliCommandInstalled: "Desktop 命令已安装。",
-		cliCommandNotInstalled: "将 Desktop 命令添加到终端。",
-		cliCommandBroken: "Desktop 命令需要修复。",
+		cliCommandInstalled: "dsh 命令已安装。",
+		cliCommandNotInstalled: "将 dsh 命令添加到终端。",
+		cliCommandBroken: "dsh 命令需要修复。",
 		cliCommandInstall: "安装",
 		cliCommandRepair: "修复",
 		cliCommandRemove: "移除",
 		cliCommandClose: "关闭",
-		cliCommandSwitch: "继续使用 Desktop 命令？",
+		cliCommandSwitch: "切换到此应用提供的 dsh 命令？",
 		cliCommandPreserve: "现有命令会被保留，不会修改其他安装或 shell 启动文件。",
 		cliCommandContinue: "继续",
 		cliCommandInstallApp: "请先将 Desktop 安装到“应用程序”文件夹，再管理 dsh 命令。",
 		cliCommandUpdating: "正在安装更新。请在安装完成后管理命令。",
 		cliCommandNewTerminal: "打开新终端并运行 dsh --version。",
-		cliCommandRemoved: "已移除 Desktop 命令注册。",
+		cliCommandRemoved: "已移除 dsh 命令注册。",
 		cliCommandPreviousRestored: "已恢复之前的启动器。",
 		cliCommandOtherKept: "其他命令安装保持不变。",
 		cliCommandBackupKept: "之前的启动器保留在：{path}",
@@ -19283,6 +19682,9 @@ const dictionaries = {
 		cliCommandFailed: "无法更新命令。请检查应用是否已安装、目标位置是否可写，然后重试。",
 		application: "应用",
 		fileMenu: "文件",
+		minimizeWindow: "最小化",
+		toggleMaximize: "最大化或还原",
+		closeWindow: "关闭",
 		closePage: "关闭页面或窗口",
 		aboutMenu: "关于 DeepSeek Harness",
 		settingsMenu: "设置…",
@@ -19327,6 +19729,23 @@ const dictionaries = {
 		restartApplication: "重启",
 		recoveryOperationFailed: "恢复操作失败",
 		disableThirdPartyPlugins: "禁用第三方插件、备份 profile patch 并重启",
+		credentialsInvalidSummary: "已保存的凭据文件无效，应用无法启动。",
+		credentialsFile: "文件：{path}",
+		credentialsReason: "原因：{reason}",
+		credentialsReasonSyntax: "第 {line} 行第 {column} 列附近有语法错误",
+		credentialsReasonVersion: "文件版本不是当前应用支持的版本，可能由更新的版本写入",
+		credentialsReasonEntry: "{section} 中的条目 {key} 不合规",
+		credentialsReasonEntryAt: "{section} 中第 {line} 行的条目名称不合规",
+		credentialsReasonContent: "内容不符合凭据文件的格式",
+		credentialsRecoveryAdvice: "可以重置凭据后重新配置；也可以退出应用，修正该文件后再打开。任务数据不受影响。",
+		showCredentialsFile: "显示凭据文件",
+		credentialsRevealFailed: "无法打开文件位置，请通过下方路径查找文件。",
+		resetCredentials: "重置并重启",
+		resetCredentialsTitle: "重置凭据",
+		resetCredentialsQuestion: "重置已保存的凭据并重启？",
+		resetCredentialsDetail: "原文件会改名为以 {name}.bak- 开头的备份文件，保留在原文件夹，不会被删除。\n\n重启后需要重新登录账号，并重新填写各模型服务的 API Key。\n\n任务、会话和其他设置不受影响。",
+		resetCredentialsConfirm: "确认",
+		retryCredentialsReset: "重试",
 		welcomeTitle: "DeepSeek Harness",
 		welcomeBrand: "DeepSeek Harness",
 		welcomeTaglineBefore: "欢迎使用 ",
@@ -19354,6 +19773,7 @@ const dictionaries = {
 		welcomeKeyLater: "稍后配置",
 		welcomeKeyBack: "返回登录",
 		welcomeSessionExpired: "登录信息已失效，请重新登录",
+		welcomeCredentialsReset: "凭据已重置，请重新登录或添加 API Key",
 		welcomeKeyBlank: "请输入 API 密钥。",
 		welcomeKeyInvalid: "请仅输入 API 密钥，不要包含引号、空格或环境变量赋值。",
 		welcomeKeyFailed: "无法保存 API 密钥，请重试。",
@@ -19398,10 +19818,12 @@ const dictionaries = {
 		updateVerifying: "正在校验更新文件…",
 		updateInstalling: "正在准备重启…",
 		updateRetry: "重试更新",
-		updateActiveTasks: "仍有进行中的任务",
-		updateActiveTasksDetail: "更新将停止进行中的任务并重启应用，是否继续？",
-		updateStopTasks: "停止任务并更新",
-		updateTasksChanged: "有新任务开始运行，请重新确认是否停止任务并更新。",
+		updateActiveTasks: "存在进行中的会话",
+		updateActiveTasksDetail: "更新将中断进行中的会话并重启应用，是否继续？",
+		updateStopTasks: "中断会话并更新",
+		updateBackgroundTasks: "有未停止的后台任务",
+		updateBackgroundTasksDetail: "更新将停止后台任务并重启应用，是否继续？",
+		updateContinue: "继续更新",
 		updateTasksUnavailable: "无法确认任务状态，请在工作区就绪后重试更新。",
 		updateFullscreenTimeout: "无法退出全屏，请退出全屏后重试更新",
 		updateStopFailed: "未能安全停止任务，更新尚未安装，请稍后重试。",
@@ -19448,25 +19870,32 @@ const dictionaries = {
 	ja: {
 		cliCommandMenu: "dsh コマンドを管理…",
 		cliCommandTitle: "dsh コマンドを管理",
-		cliCommandLocation: "デスクトップコマンド: {path}",
+		cliCommandAppImage: "AppImage: {path}\n\nAppImage を移動または名前変更した場合は、新しい場所から一度起動してください。",
+		cliCommandImageConflict: "dsh コマンドをインストールできません",
+		cliCommandMoveImage: "AppImage が ~/.local/bin/dsh にあります。移動または名前を変更してから、もう一度アプリを開いてください。",
+		cliCommandRegistration: "アプリの起動先が利用できません。",
+		cliCommandRestoreEntry: "アプリを再起動して再試行してください。",
+		cliCommandEntryOccupied: "起動用のパスが使用されています。{path} を確認してください。",
+		cliCommandPathHint: "dsh が見つからない場合は、~/.local/bin を PATH に追加してください。",
+		cliCommandLocation: "インストール先: {path}",
 		cliCommandSelected: "現在の dsh コマンド: {path}",
 		cliCommandTarget: "現在のランチャーターゲット: {path}",
-		cliCommandShadowed: "別の dsh が優先されています。デフォルトでデスクトップコマンドを使用するには、そのインストールを削除するか順序を変更してください。デスクトップコマンドはフルパスでも実行できます。",
+		cliCommandShadowed: "別の dsh が優先されています。デフォルトで dsh コマンドを使用するには、そのインストールを削除するか順序を変更してください。dsh コマンドはフルパスでも実行できます。",
 		cliCommandSelectionUnknown: "シェルコマンドを確認できませんでした。エイリアスや別の dsh インストールが優先されている可能性があります。",
-		cliCommandInstalled: "デスクトップコマンドがインストールされています。",
-		cliCommandNotInstalled: "デスクトップコマンドをターミナルに追加します。",
-		cliCommandBroken: "デスクトップコマンドの修復が必要です。",
+		cliCommandInstalled: "dsh コマンドがインストールされています。",
+		cliCommandNotInstalled: "dsh コマンドをターミナルに追加します。",
+		cliCommandBroken: "dsh コマンドの修復が必要です。",
 		cliCommandInstall: "インストール",
 		cliCommandRepair: "修復",
 		cliCommandRemove: "削除",
 		cliCommandClose: "閉じる",
-		cliCommandSwitch: "デスクトップコマンドで続行しますか？",
+		cliCommandSwitch: "このアプリの dsh コマンドに切り替えますか？",
 		cliCommandPreserve: "既存のコマンドは保持されます。他のインストールやシェルの起動ファイルは変更されません。",
 		cliCommandContinue: "続行",
 		cliCommandInstallApp: "dsh コマンドを管理する前に、デスクトップをアプリケーションフォルダにインストールしてください。",
 		cliCommandUpdating: "アップデートをインストール中です。インストール完了後にコマンドを管理してください。",
 		cliCommandNewTerminal: "新しいターミナルを開いて dsh --version を実行してください。",
-		cliCommandRemoved: "デスクトップコマンドの登録を削除しました。",
+		cliCommandRemoved: "dsh コマンドの登録を削除しました。",
 		cliCommandPreviousRestored: "以前のランチャーを復元しました。",
 		cliCommandOtherKept: "他のコマンドインストールはそのまま残されています。",
 		cliCommandBackupKept: "以前のランチャーは次の場所に保持されています: {path}",
@@ -19475,6 +19904,9 @@ const dictionaries = {
 		cliCommandFailed: "コマンドを更新できませんでした。アプリケーションがインストールされ、保存先に書き込み権限があることを確認してから再試行してください。",
 		application: "アプリケーション",
 		fileMenu: "ファイル",
+		minimizeWindow: "最小化",
+		toggleMaximize: "最大化または元に戻す",
+		closeWindow: "閉じる",
 		closePage: "ページまたはウィンドウを閉じる",
 		aboutMenu: "DeepSeek Harness について",
 		settingsMenu: "設定…",
@@ -19519,6 +19951,23 @@ const dictionaries = {
 		restartApplication: "再起動",
 		recoveryOperationFailed: "復旧操作に失敗しました",
 		disableThirdPartyPlugins: "サードパーティのプラグインを無効化し、プロファイルパッチをバックアップして再起動",
+		credentialsInvalidSummary: "保存済みの認証情報ファイルが無効なため、アプリケーションを起動できません。",
+		credentialsFile: "ファイル: {path}",
+		credentialsReason: "原因: {reason}",
+		credentialsReasonSyntax: "{line} 行 {column} 列付近に構文エラーがあります",
+		credentialsReasonVersion: "ファイルのバージョンがこのアプリケーションで読み取れるものではありません。新しいバージョンが書き込んだ可能性があります",
+		credentialsReasonEntry: "{section} の項目 {key} が無効です",
+		credentialsReasonEntryAt: "{section} の {line} 行目の項目名が無効です",
+		credentialsReasonContent: "内容が認証情報ファイルの形式ではありません",
+		credentialsRecoveryAdvice: "認証情報をリセットして設定し直すか、アプリケーションを終了してファイルを修正し、もう一度開いてください。タスクには影響しません。",
+		showCredentialsFile: "認証情報ファイルを表示",
+		credentialsRevealFailed: "ファイルの場所を開けませんでした。以下のパスからファイルを探してください。",
+		resetCredentials: "リセットして再起動",
+		resetCredentialsTitle: "認証情報をリセット",
+		resetCredentialsQuestion: "保存済みの認証情報をリセットして再起動しますか？",
+		resetCredentialsDetail: "現在のファイルは {name}.bak- で始まる名前のバックアップに変更され、同じフォルダーに残ります。削除されるものはありません。\n\n再起動後、もう一度ログインし、各モデルプロバイダーのAPIキーを入力し直してください。\n\nタスク、セッション、その他の設定には影響しません。",
+		resetCredentialsConfirm: "確認",
+		retryCredentialsReset: "再試行",
 		welcomeTitle: "DeepSeek Harness",
 		welcomeBrand: "DeepSeek Harness",
 		welcomeTaglineBefore: "ようこそ ",
@@ -19546,6 +19995,7 @@ const dictionaries = {
 		welcomeKeyLater: "後で設定",
 		welcomeKeyBack: "ログインに戻る",
 		welcomeSessionExpired: "アカウントからログアウトしました。再度ログインしてください。",
+		welcomeCredentialsReset: "認証情報をリセットしました。ログインするかAPIキーを追加してください。",
 		welcomeKeyBlank: "APIキーを入力してください。",
 		welcomeKeyInvalid: "引用符、スペース、環境変数の代入を含めず、APIキーそのものを入力してください。",
 		welcomeKeyFailed: "APIキーを保存できませんでした。もう一度お試しください。",
@@ -19590,10 +20040,12 @@ const dictionaries = {
 		updateVerifying: "アップデートファイルを検証中…",
 		updateInstalling: "再起動の準備中…",
 		updateRetry: "アップデートを再試行",
-		updateActiveTasks: "タスクがまだ実行中です",
-		updateActiveTasksDetail: "アップデートすると実行中のタスクが停止し、アプリが再起動します。続行しますか？",
-		updateStopTasks: "タスクを停止してアップデート",
-		updateTasksChanged: "新しいタスクが開始されました。タスクを停止してアップデートするには再度確認してください。",
+		updateActiveTasks: "進行中のセッションがあります",
+		updateActiveTasksDetail: "アップデートすると進行中のセッションが中断され、アプリが再起動します。続行しますか？",
+		updateStopTasks: "セッションを中断してアップデート",
+		updateBackgroundTasks: "実行中のバックグラウンドタスクがあります",
+		updateBackgroundTasksDetail: "アップデートするとバックグラウンドタスクが停止し、アプリが再起動します。続行しますか？",
+		updateContinue: "アップデートを続行",
 		updateTasksUnavailable: "タスクの状態を取得できません。ワークスペースの準備ができてから再度アップデートをお試しください。",
 		updateFullscreenTimeout: "フルスクリーンを終了できませんでした。フルスクリーンを終了してからアップデートを再試行してください。",
 		updateStopFailed: "タスクを安全に停止できませんでした。アップデートはインストールされていません。後でもう一度お試しください。",
@@ -19640,25 +20092,32 @@ const dictionaries = {
 	es: {
 		cliCommandMenu: "Administrar el comando dsh…",
 		cliCommandTitle: "Administrar el comando dsh",
-		cliCommandLocation: "Comando de escritorio: {path}",
+		cliCommandAppImage: "AppImage: {path}\n\nSi mueve o cambia el nombre de la AppImage, iníciela una vez desde su nueva ubicación.",
+		cliCommandImageConflict: "No se puede instalar el comando dsh",
+		cliCommandMoveImage: "La AppImage ocupa ~/.local/bin/dsh. Muévala o cámbiele el nombre y vuelva a abrir la aplicación.",
+		cliCommandRegistration: "El lanzador no está disponible.",
+		cliCommandRestoreEntry: "Reinicie la aplicación e inténtelo de nuevo.",
+		cliCommandEntryOccupied: "La ruta del lanzador está ocupada. Revise {path}.",
+		cliCommandPathHint: "Si no se encuentra dsh, añada ~/.local/bin a PATH.",
+		cliCommandLocation: "Ubicación de instalación: {path}",
 		cliCommandSelected: "Comando dsh actual: {path}",
 		cliCommandTarget: "Objetivo actual del lanzador: {path}",
-		cliCommandShadowed: "Otro dsh tiene prioridad. Elimine o reordene esa instalación para usar el comando Escritorio de forma predeterminada. También puede ejecutar el comando Escritorio por su ruta completa.",
+		cliCommandShadowed: "Otro dsh tiene prioridad. Elimine o reordene esa instalación para usar el comando dsh de forma predeterminada. También puede ejecutar el comando dsh por su ruta completa.",
 		cliCommandSelectionUnknown: "No se pudo verificar su comando de shell. Un alias u otra instalación de dsh puede tener prioridad.",
-		cliCommandInstalled: "El comando Escritorio está instalado.",
-		cliCommandNotInstalled: "Agregue el comando Escritorio a su terminal.",
-		cliCommandBroken: "El comando de escritorio necesita reparación.",
+		cliCommandInstalled: "El comando dsh está instalado.",
+		cliCommandNotInstalled: "Agregue el comando dsh a su terminal.",
+		cliCommandBroken: "El comando dsh necesita reparación.",
 		cliCommandInstall: "Instalar",
 		cliCommandRepair: "Reparación",
 		cliCommandRemove: "Quitar",
 		cliCommandClose: "Cerrar",
-		cliCommandSwitch: "¿Continuar con el comando Escritorio?",
+		cliCommandSwitch: "¿Cambiar al comando dsh de esta aplicación?",
 		cliCommandPreserve: "Se conservará un comando existente. Otras instalaciones y archivos de inicio del shell no se modificarán.",
 		cliCommandContinue: "Continuar",
 		cliCommandInstallApp: "Instale Desktop en su carpeta de Aplicaciones antes de administrar el comando dsh.",
 		cliCommandUpdating: "Se está instalando una actualización. Administre el comando una vez finalizada la instalación.",
 		cliCommandNewTerminal: "Abra una nueva terminal y ejecute dsh --version.",
-		cliCommandRemoved: "Se eliminó el registro de comandos de escritorio.",
+		cliCommandRemoved: "Se eliminó el registro del comando dsh.",
 		cliCommandPreviousRestored: "El lanzador anterior ha sido restaurado.",
 		cliCommandOtherKept: "Otras instalaciones de mando se han dejado en su lugar.",
 		cliCommandBackupKept: "Se conserva un lanzador anterior en: {path}",
@@ -19667,6 +20126,9 @@ const dictionaries = {
 		cliCommandFailed: "El comando no se pudo actualizar. Verifique que la aplicación esté instalada y que se pueda escribir en el destino, luego vuelva a intentarlo.",
 		application: "Solicitud",
 		fileMenu: "Archivo",
+		minimizeWindow: "Minimizar",
+		toggleMaximize: "Maximizar o restaurar",
+		closeWindow: "Cerrar",
 		closePage: "Cerrar página o ventana",
 		aboutMenu: "Acerca de DeepSeek Harness",
 		settingsMenu: "Configuración…",
@@ -19711,6 +20173,23 @@ const dictionaries = {
 		restartApplication: "Reiniciar",
 		recoveryOperationFailed: "La operación de recuperación falló",
 		disableThirdPartyPlugins: "Deshabilite los complementos de terceros, haga una copia de seguridad del parche del perfil y reinicie",
+		credentialsInvalidSummary: "El archivo de credenciales guardado no es válido, por lo que la aplicación no puede iniciarse.",
+		credentialsFile: "Archivo: {path}",
+		credentialsReason: "Motivo: {reason}",
+		credentialsReasonSyntax: "error de sintaxis cerca de la línea {line}, columna {column}",
+		credentialsReasonVersion: "la versión del archivo no es una que esta aplicación pueda leer; puede que la haya escrito una versión más reciente",
+		credentialsReasonEntry: "la entrada {key} de {section} no es válida",
+		credentialsReasonEntryAt: "el nombre de la entrada en la línea {line} de {section} no es válido",
+		credentialsReasonContent: "el contenido no tiene el formato del archivo de credenciales",
+		credentialsRecoveryAdvice: "Restablezca las credenciales y configúrelas de nuevo, o salga, corrija el archivo y vuelva a abrir la aplicación. Sus tareas no se ven afectadas.",
+		showCredentialsFile: "Mostrar el archivo de credenciales",
+		credentialsRevealFailed: "No se pudo abrir la ubicación del archivo. Use la ruta que aparece a continuación para encontrarlo.",
+		resetCredentials: "Restablecer y reiniciar",
+		resetCredentialsTitle: "Restablecer credenciales",
+		resetCredentialsQuestion: "¿Restablecer las credenciales guardadas y reiniciar?",
+		resetCredentialsDetail: "El archivo actual se renombra como una copia de seguridad cuyo nombre empieza por {name}.bak- y se conserva en la misma carpeta. No se elimina nada.\n\nDespués de reiniciar, inicie sesión de nuevo y vuelva a introducir la clave API de cada proveedor de modelos.\n\nLas tareas, las sesiones y los demás ajustes no se ven afectados.",
+		resetCredentialsConfirm: "Confirmar",
+		retryCredentialsReset: "Reintentar",
 		welcomeTitle: "DeepSeek Harness",
 		welcomeBrand: "DeepSeek Harness",
 		welcomeTaglineBefore: "Bienvenido a ",
@@ -19738,6 +20217,7 @@ const dictionaries = {
 		welcomeKeyLater: "Configurar más tarde",
 		welcomeKeyBack: "Volver para iniciar sesión",
 		welcomeSessionExpired: "Has cerrado sesión en tu cuenta, inicia sesión nuevamente.",
+		welcomeCredentialsReset: "Las credenciales se restablecieron. Inicie sesión o agregue una clave API para continuar.",
 		welcomeKeyBlank: "Ingrese una clave API.",
 		welcomeKeyInvalid: "Ingrese la clave API, sin comillas, espacios ni una asignación de variable de entorno.",
 		welcomeKeyFailed: "No se pudo guardar la clave API. Por favor inténtalo de nuevo.",
@@ -19782,10 +20262,12 @@ const dictionaries = {
 		updateVerifying: "Verificando archivos de actualización...",
 		updateInstalling: "Preparándose para reiniciar…",
 		updateRetry: "Reintentar actualización",
-		updateActiveTasks: "Las tareas aún están en progreso",
-		updateActiveTasksDetail: "La actualización detendrá las tareas en curso y reiniciará la aplicación. ¿Continuar?",
-		updateStopTasks: "Detener tareas y actualizar",
-		updateTasksChanged: "Han comenzado nuevas tareas. Confirme nuevamente para detener las tareas y actualizar.",
+		updateActiveTasks: "Hay sesiones en curso",
+		updateActiveTasksDetail: "La actualización interrumpirá las sesiones en curso y reiniciará la aplicación. ¿Continuar?",
+		updateStopTasks: "Interrumpir sesiones y actualizar",
+		updateBackgroundTasks: "Hay tareas en segundo plano activas",
+		updateBackgroundTasksDetail: "La actualización detendrá las tareas en segundo plano y reiniciará la aplicación. ¿Continuar?",
+		updateContinue: "Continuar con la actualización",
 		updateTasksUnavailable: "El estado de la tarea no está disponible. Intente actualizar nuevamente cuando el espacio de trabajo esté listo.",
 		updateFullscreenTimeout: "No se pudo salir de la pantalla completa. Salga de la pantalla completa y luego vuelva a intentar la actualización.",
 		updateStopFailed: "No se pudieron detener las tareas de forma segura. La actualización no se ha instalado. Inténtelo de nuevo más tarde.",
@@ -19832,25 +20314,32 @@ const dictionaries = {
 	fr: {
 		cliCommandMenu: "Gérer la commande dsh…",
 		cliCommandTitle: "Gérer la commande dsh",
-		cliCommandLocation: "Commande de bureau\xA0: {path}",
+		cliCommandAppImage: "AppImage\xA0: {path}\n\nSi vous déplacez ou renommez l’AppImage, lancez-la une fois depuis son nouvel emplacement.",
+		cliCommandImageConflict: "Impossible d’installer la commande dsh",
+		cliCommandMoveImage: "L’AppImage occupe ~/.local/bin/dsh. Déplacez-la ou renommez-la, puis rouvrez l’application.",
+		cliCommandRegistration: "Le lanceur est indisponible.",
+		cliCommandRestoreEntry: "Redémarrez l’application et réessayez.",
+		cliCommandEntryOccupied: "Le chemin du lanceur est occupé. Vérifiez {path}.",
+		cliCommandPathHint: "Si dsh est introuvable, ajoutez ~/.local/bin au PATH.",
+		cliCommandLocation: "Emplacement d’installation\xA0: {path}",
 		cliCommandSelected: "Commande dsh actuelle\xA0: {path}",
 		cliCommandTarget: "Cible actuelle du lanceur\xA0: {path}",
-		cliCommandShadowed: "Un autre dsh est prioritaire. Supprimez ou réorganisez cette installation pour utiliser la commande Bureau par défaut. Vous pouvez également exécuter la commande Desktop par son chemin complet.",
+		cliCommandShadowed: "Un autre dsh est prioritaire. Supprimez ou réorganisez cette installation pour utiliser la commande dsh par défaut. Vous pouvez également exécuter la commande dsh par son chemin complet.",
 		cliCommandSelectionUnknown: "Votre commande shell n'a pas pu être vérifiée. Un alias ou une autre installation dsh peut être prioritaire.",
-		cliCommandInstalled: "La commande Bureau est installée.",
-		cliCommandNotInstalled: "Ajoutez la commande Bureau à votre terminal.",
-		cliCommandBroken: "La commande Bureau doit être réparée.",
+		cliCommandInstalled: "La commande dsh est installée.",
+		cliCommandNotInstalled: "Ajoutez la commande dsh à votre terminal.",
+		cliCommandBroken: "La commande dsh doit être réparée.",
 		cliCommandInstall: "Installer",
 		cliCommandRepair: "Réparer",
 		cliCommandRemove: "Supprimer",
 		cliCommandClose: "Fermer",
-		cliCommandSwitch: "Continuer avec la commande Bureau\xA0?",
+		cliCommandSwitch: "Utiliser la commande dsh de cette application\xA0?",
 		cliCommandPreserve: "Une commande existante sera conservée. Les autres installations et fichiers de démarrage du shell ne seront pas modifiés.",
 		cliCommandContinue: "Continuer",
 		cliCommandInstallApp: "Installez Desktop dans votre dossier Applications avant de gérer la commande dsh.",
 		cliCommandUpdating: "Une mise à jour est en cours d'installation. Gérez la commande une fois l'installation terminée.",
 		cliCommandNewTerminal: "Ouvrez un nouveau terminal et exécutez dsh --version.",
-		cliCommandRemoved: "Enregistrement des commandes de bureau supprimé.",
+		cliCommandRemoved: "Enregistrement de la commande dsh supprimé.",
 		cliCommandPreviousRestored: "Le lanceur précédent a été restauré.",
 		cliCommandOtherKept: "D'autres installations de commandement ont été laissées en place.",
 		cliCommandBackupKept: "Un lanceur précédent est conservé à\xA0: {path}",
@@ -19859,6 +20348,9 @@ const dictionaries = {
 		cliCommandFailed: "La commande n'a pas pu être mise à jour. Vérifiez que l'application est installée et que la destination est accessible en écriture, puis réessayez.",
 		application: "Application",
 		fileMenu: "Fichier",
+		minimizeWindow: "Réduire",
+		toggleMaximize: "Agrandir ou restaurer",
+		closeWindow: "Fermer",
 		closePage: "Fermer la page ou la fenêtre",
 		aboutMenu: "À propos de DeepSeek Harness",
 		settingsMenu: "Paramètres…",
@@ -19903,6 +20395,23 @@ const dictionaries = {
 		restartApplication: "Redémarrer",
 		recoveryOperationFailed: "L'opération de récupération a échoué",
 		disableThirdPartyPlugins: "Désactivez les plugins tiers, sauvegardez le correctif de profil et redémarrez",
+		credentialsInvalidSummary: "Le fichier d’identifiants enregistré n’est pas valide ; l’application ne peut donc pas démarrer.",
+		credentialsFile: "Fichier : {path}",
+		credentialsReason: "Raison : {reason}",
+		credentialsReasonSyntax: "erreur de syntaxe près de la ligne {line}, colonne {column}",
+		credentialsReasonVersion: "la version du fichier n’est pas lisible par cette application ; une version plus récente l’a peut-être écrit",
+		credentialsReasonEntry: "l’entrée {key} sous {section} n’est pas valide",
+		credentialsReasonEntryAt: "le nom de l’entrée à la ligne {line} sous {section} n’est pas valide",
+		credentialsReasonContent: "le contenu n’est pas au format du fichier d’identifiants",
+		credentialsRecoveryAdvice: "Réinitialisez les identifiants et configurez-les de nouveau, ou quittez, corrigez le fichier, puis rouvrez l’application. Vos tâches ne sont pas affectées.",
+		showCredentialsFile: "Afficher le fichier d’identifiants",
+		credentialsRevealFailed: "L’emplacement du fichier n’a pas pu être ouvert. Utilisez le chemin ci-dessous pour trouver le fichier.",
+		resetCredentials: "Réinitialiser et redémarrer",
+		resetCredentialsTitle: "Réinitialiser les identifiants",
+		resetCredentialsQuestion: "Réinitialiser les identifiants enregistrés et redémarrer ?",
+		resetCredentialsDetail: "Le fichier actuel est renommé en une sauvegarde dont le nom commence par {name}.bak- et reste dans le même dossier. Rien n’est supprimé.\n\nAprès le redémarrage, connectez-vous de nouveau et saisissez à nouveau la clé API de chaque fournisseur de modèles.\n\nLes tâches, les sessions et les autres paramètres ne sont pas affectés.",
+		resetCredentialsConfirm: "Confirmer",
+		retryCredentialsReset: "Réessayer",
 		welcomeTitle: "DeepSeek Harness",
 		welcomeBrand: "DeepSeek Harness",
 		welcomeTaglineBefore: "Bienvenue à ",
@@ -19930,6 +20439,7 @@ const dictionaries = {
 		welcomeKeyLater: "Configurer plus tard",
 		welcomeKeyBack: "Retour pour vous connecter",
 		welcomeSessionExpired: "Vous vous êtes déconnecté de votre compte, veuillez vous reconnecter.",
+		welcomeCredentialsReset: "Les identifiants ont été réinitialisés. Connectez-vous ou ajoutez une clé API pour continuer.",
 		welcomeKeyBlank: "Entrez une clé API.",
 		welcomeKeyInvalid: "Entrez la clé API elle-même, sans guillemets, espaces ni affectation de variable d'environnement.",
 		welcomeKeyFailed: "Impossible d'enregistrer la clé API. Veuillez réessayer.",
@@ -19974,10 +20484,12 @@ const dictionaries = {
 		updateVerifying: "Vérification des fichiers de mise à jour…",
 		updateInstalling: "Préparation du redémarrage…",
 		updateRetry: "Réessayez la mise à jour",
-		updateActiveTasks: "Les tâches sont toujours en cours",
-		updateActiveTasksDetail: "La mise à jour arrêtera les tâches en cours et redémarrera l'application. Continuer?",
-		updateStopTasks: "Arrêter les tâches et mettre à jour",
-		updateTasksChanged: "De nouvelles tâches ont commencé. Confirmez à nouveau pour arrêter les tâches et mettre à jour.",
+		updateActiveTasks: "Sessions en cours",
+		updateActiveTasksDetail: "La mise à jour interrompra les sessions en cours et redémarrera l’application. Continuer\xA0?",
+		updateStopTasks: "Interrompre les sessions et mettre à jour",
+		updateBackgroundTasks: "Des tâches sont encore en cours en arrière-plan",
+		updateBackgroundTasksDetail: "La mise à jour arrêtera les tâches en arrière-plan et redémarrera l’application. Continuer\xA0?",
+		updateContinue: "Poursuivre la mise à jour",
 		updateTasksUnavailable: "L'état de la tâche n'est pas disponible. Essayez à nouveau de mettre à jour lorsque l'espace de travail est prêt.",
 		updateFullscreenTimeout: "Impossible de quitter le mode plein écran. Quittez le mode plein écran, puis réessayez la mise à jour.",
 		updateStopFailed: "Impossible d'arrêter les tâches en toute sécurité. La mise à jour n'a pas été installée. Veuillez réessayer plus tard.",
@@ -20024,25 +20536,32 @@ const dictionaries = {
 	de: {
 		cliCommandMenu: "dsh-Befehl verwalten…",
 		cliCommandTitle: "dsh-Befehl verwalten",
-		cliCommandLocation: "Desktop-Befehl: {path}",
+		cliCommandAppImage: "AppImage: {path}\n\nStarten Sie das AppImage nach dem Verschieben oder Umbenennen einmal am neuen Speicherort.",
+		cliCommandImageConflict: "Der dsh-Befehl kann nicht installiert werden",
+		cliCommandMoveImage: "Das AppImage belegt ~/.local/bin/dsh. Verschieben Sie es oder benennen Sie es um und öffnen Sie die App erneut.",
+		cliCommandRegistration: "Der App-Starter ist nicht verfügbar.",
+		cliCommandRestoreEntry: "Starten Sie die App neu und versuchen Sie es erneut.",
+		cliCommandEntryOccupied: "Der Pfad des App-Starters ist belegt. Prüfen Sie {path}.",
+		cliCommandPathHint: "Wenn dsh nicht gefunden wird, fügen Sie ~/.local/bin zu PATH hinzu.",
+		cliCommandLocation: "Installationsort: {path}",
 		cliCommandSelected: "Aktueller dsh-Befehl: {path}",
 		cliCommandTarget: "Aktuelles Launcher-Ziel: {path}",
-		cliCommandShadowed: "Ein anderer dsh hat Vorrang. Entfernen Sie diese Installation oder ordnen Sie sie neu an, um standardmäßig den Desktop-Befehl zu verwenden. Sie können den Desktop-Befehl auch über seinen vollständigen Pfad ausführen.",
+		cliCommandShadowed: "Ein anderer dsh hat Vorrang. Entfernen Sie diese Installation oder ordnen Sie sie neu an, um standardmäßig den dsh-Befehl zu verwenden. Sie können den dsh-Befehl auch über seinen vollständigen Pfad ausführen.",
 		cliCommandSelectionUnknown: "Ihr Shell-Befehl konnte nicht überprüft werden. Ein Alias oder eine andere dsh-Installation kann Vorrang haben.",
-		cliCommandInstalled: "Der Desktop-Befehl ist installiert.",
-		cliCommandNotInstalled: "Fügen Sie den Desktop-Befehl zu Ihrem Terminal hinzu.",
-		cliCommandBroken: "Der Desktop-Befehl muss repariert werden.",
+		cliCommandInstalled: "Der dsh-Befehl ist installiert.",
+		cliCommandNotInstalled: "Fügen Sie den dsh-Befehl zu Ihrem Terminal hinzu.",
+		cliCommandBroken: "Der dsh-Befehl muss repariert werden.",
 		cliCommandInstall: "Installieren",
 		cliCommandRepair: "Reparieren",
 		cliCommandRemove: "Entfernen",
 		cliCommandClose: "Schließen",
-		cliCommandSwitch: "Mit dem Desktop-Befehl fortfahren?",
+		cliCommandSwitch: "Zum dsh-Befehl dieser App wechseln?",
 		cliCommandPreserve: "Ein vorhandener Befehl bleibt erhalten. Andere Installationen und Shell-Startdateien werden nicht geändert.",
 		cliCommandContinue: "Weiter",
 		cliCommandInstallApp: "Installieren Sie Desktop in Ihrem Anwendungsordner, bevor Sie den Befehl dsh verwalten.",
 		cliCommandUpdating: "Ein Update wird installiert. Verwalten Sie den Befehl nach Abschluss der Installation.",
 		cliCommandNewTerminal: "Öffnen Sie ein neues Terminal und führen Sie dsh --version aus.",
-		cliCommandRemoved: "Desktop-Befehlsregistrierung entfernt.",
+		cliCommandRemoved: "dsh-Befehlsregistrierung entfernt.",
 		cliCommandPreviousRestored: "Der vorherige Launcher wurde wiederhergestellt.",
 		cliCommandOtherKept: "Andere Befehlsinstallationen wurden beibehalten.",
 		cliCommandBackupKept: "Ein früherer Launcher ist unter folgender Adresse erhalten: {path}",
@@ -20051,6 +20570,9 @@ const dictionaries = {
 		cliCommandFailed: "Der Befehl konnte nicht aktualisiert werden. Überprüfen Sie, ob die Anwendung installiert ist und das Ziel beschreibbar ist, und versuchen Sie es dann erneut.",
 		application: "Anwendung",
 		fileMenu: "Datei",
+		minimizeWindow: "Minimieren",
+		toggleMaximize: "Maximieren oder wiederherstellen",
+		closeWindow: "Schließen",
 		closePage: "Seite oder Fenster schließen",
 		aboutMenu: "Über DeepSeek Harness",
 		settingsMenu: "Einstellungen…",
@@ -20095,6 +20617,23 @@ const dictionaries = {
 		restartApplication: "Neustart",
 		recoveryOperationFailed: "Der Wiederherstellungsvorgang ist fehlgeschlagen",
 		disableThirdPartyPlugins: "Deaktivieren Sie Plugins von Drittanbietern, sichern Sie den Profil-Patch und starten Sie neu",
+		credentialsInvalidSummary: "Die gespeicherte Datei mit den Anmeldedaten ist ungültig, daher kann die Anwendung nicht starten.",
+		credentialsFile: "Datei: {path}",
+		credentialsReason: "Grund: {reason}",
+		credentialsReasonSyntax: "Syntaxfehler in der Nähe von Zeile {line}, Spalte {column}",
+		credentialsReasonVersion: "die Dateiversion kann von dieser Anwendung nicht gelesen werden; möglicherweise hat eine neuere Version sie geschrieben",
+		credentialsReasonEntry: "der Eintrag {key} unter {section} ist ungültig",
+		credentialsReasonEntryAt: "der Name des Eintrags in Zeile {line} unter {section} ist ungültig",
+		credentialsReasonContent: "der Inhalt entspricht nicht dem Format der Anmeldedaten-Datei",
+		credentialsRecoveryAdvice: "Setzen Sie die Anmeldedaten zurück und richten Sie sie erneut ein, oder beenden Sie die Anwendung, korrigieren Sie die Datei und öffnen Sie die Anwendung erneut. Ihre Aufgaben sind nicht betroffen.",
+		showCredentialsFile: "Anmeldedaten-Datei anzeigen",
+		credentialsRevealFailed: "Der Speicherort der Datei konnte nicht geöffnet werden. Verwenden Sie den folgenden Pfad, um die Datei zu finden.",
+		resetCredentials: "Zurücksetzen und neu starten",
+		resetCredentialsTitle: "Anmeldedaten zurücksetzen",
+		resetCredentialsQuestion: "Gespeicherte Anmeldedaten zurücksetzen und neu starten?",
+		resetCredentialsDetail: "Die aktuelle Datei wird in eine Sicherung umbenannt, deren Name mit {name}.bak- beginnt, und bleibt im selben Ordner. Es wird nichts gelöscht.\n\nMelden Sie sich nach dem Neustart erneut an und geben Sie den API-Schlüssel für jeden Modellanbieter erneut ein.\n\nAufgaben, Sitzungen und andere Einstellungen sind nicht betroffen.",
+		resetCredentialsConfirm: "Bestätigen",
+		retryCredentialsReset: "Erneut versuchen",
 		welcomeTitle: "DeepSeek Harness",
 		welcomeBrand: "DeepSeek Harness",
 		welcomeTaglineBefore: "Willkommen bei ",
@@ -20122,6 +20661,7 @@ const dictionaries = {
 		welcomeKeyLater: "Später einrichten",
 		welcomeKeyBack: "Zurück zur Anmeldung",
 		welcomeSessionExpired: "Sie haben sich von Ihrem Konto abgemeldet. Bitte melden Sie sich erneut an.",
+		welcomeCredentialsReset: "Die Anmeldedaten wurden zurückgesetzt. Melden Sie sich an oder fügen Sie einen API-Schlüssel hinzu, um fortzufahren.",
 		welcomeKeyBlank: "Geben Sie einen API-Schlüssel ein.",
 		welcomeKeyInvalid: "Geben Sie den API-Schlüssel selbst ein, ohne Anführungszeichen, Leerzeichen oder eine Umgebungsvariablenzuweisung.",
 		welcomeKeyFailed: "Der API-Schlüssel konnte nicht gespeichert werden. Bitte versuchen Sie es erneut.",
@@ -20166,10 +20706,12 @@ const dictionaries = {
 		updateVerifying: "Aktualisierungsdateien werden überprüft…",
 		updateInstalling: "Neustart wird vorbereitet…",
 		updateRetry: "Update erneut versuchen",
-		updateActiveTasks: "Aufgaben sind noch in Bearbeitung",
-		updateActiveTasksDetail: "Durch die Aktualisierung werden die laufenden Aufgaben gestoppt und die App neu gestartet. Weitermachen?",
-		updateStopTasks: "Aufgaben beenden und Update installieren",
-		updateTasksChanged: "Neue Aufgaben haben begonnen. Bestätigen Sie erneut, um die Aufgaben zu stoppen und zu aktualisieren.",
+		updateActiveTasks: "Laufende Sitzungen",
+		updateActiveTasksDetail: "Das Update unterbricht laufende Sitzungen und startet die App neu. Fortfahren?",
+		updateStopTasks: "Sitzungen unterbrechen und aktualisieren",
+		updateBackgroundTasks: "Hintergrundaufgaben laufen noch",
+		updateBackgroundTasksDetail: "Das Update beendet die Hintergrundaufgaben und startet die App neu. Fortfahren?",
+		updateContinue: "Update fortsetzen",
 		updateTasksUnavailable: "Der Aufgabenstatus ist nicht verfügbar. Versuchen Sie erneut, die Aktualisierung durchzuführen, wenn der Arbeitsbereich bereit ist.",
 		updateFullscreenTimeout: "Der Vollbildmodus konnte nicht beendet werden. Beenden Sie den Vollbildmodus und versuchen Sie dann erneut, das Update durchzuführen.",
 		updateStopFailed: "Die Aufgaben konnten nicht sicher gestoppt werden. Das Update wurde nicht installiert. Bitte versuchen Sie es später noch einmal.",
@@ -20216,40 +20758,50 @@ const dictionaries = {
 	ru: {
 		cliCommandMenu: "Управление командой dsh…",
 		cliCommandTitle: "Управление командой dsh",
-		cliCommandLocation: "Команда Desktop: {path}",
-		cliCommandSelected: "Текущая команда dsh: {path}.",
+		cliCommandAppImage: "AppImage: {path}\n\nПосле перемещения или переименования AppImage запустите его один раз из нового расположения.",
+		cliCommandImageConflict: "Не удалось установить команду dsh",
+		cliCommandMoveImage: "AppImage занимает путь ~/.local/bin/dsh. Переместите или переименуйте файл и снова откройте приложение.",
+		cliCommandRegistration: "Лаунчер приложения недоступен.",
+		cliCommandRestoreEntry: "Перезапустите приложение и повторите попытку.",
+		cliCommandEntryOccupied: "Путь лаунчера занят. Проверьте {path}.",
+		cliCommandPathHint: "Если команда dsh не найдена, добавьте ~/.local/bin в PATH.",
+		cliCommandLocation: "Путь установки: {path}",
+		cliCommandSelected: "Текущая команда dsh: {path}",
 		cliCommandTarget: "Текущая цель лаунчера: {path}",
-		cliCommandShadowed: "Другой dsh имеет приоритет. Удалите или измените порядок установки, чтобы использовать команду «Desktop» по умолчанию. Вы также можете запустить команду «Desktop» по ее полному пути.",
-		cliCommandSelectionUnknown: "Не удалось проверить вашу команду оболочки. Псевдоним или другая установка dsh может иметь приоритет.",
-		cliCommandInstalled: "Команда «Desktop» установлена.",
-		cliCommandNotInstalled: "Добавьте команду «Desktop» в свой терминал.",
-		cliCommandBroken: "Команда Desktop требует ремонта.",
+		cliCommandShadowed: "Другой dsh имеет приоритет. Измените PATH или используйте полный путь установки, указанный выше.",
+		cliCommandSelectionUnknown: "Не удалось проверить команду в вашей оболочке. Псевдоним или другая установка dsh может иметь приоритет.",
+		cliCommandInstalled: "Команда dsh установлена.",
+		cliCommandNotInstalled: "Добавьте команду dsh в свой терминал.",
+		cliCommandBroken: "Команда dsh требует исправления.",
 		cliCommandInstall: "Установить",
 		cliCommandRepair: "Исправить",
 		cliCommandRemove: "Удалить",
 		cliCommandClose: "Закрыть",
-		cliCommandSwitch: "Продолжить команду «Desktop»?",
+		cliCommandSwitch: "Переключиться на команду dsh из этого приложения?",
 		cliCommandPreserve: "Существующая команда будет сохранена. Другие установки и файлы запуска оболочки не будут изменены.",
 		cliCommandContinue: "Продолжить",
-		cliCommandInstallApp: "Установите Desktop в папку «Приложения», прежде чем управлять командой dsh.",
+		cliCommandInstallApp: "Установите Desktop в папку «Программы», прежде чем управлять командой dsh.",
 		cliCommandUpdating: "Идет установка обновления. Управляйте командой после завершения установки.",
 		cliCommandNewTerminal: "Откройте новый терминал и запустите dsh --version.",
-		cliCommandRemoved: "Регистрация команд Desktop удалена.",
+		cliCommandRemoved: "Регистрация команды dsh удалена.",
 		cliCommandPreviousRestored: "Предыдущий лаунчер восстановлен.",
-		cliCommandOtherKept: "Остальные командные установки остались на месте.",
-		cliCommandBackupKept: "Предыдущий лаунчер сохранился по адресу: {path}.",
-		cliCommandChanged: "Команда или PATH изменилась, пока это диалоговое окно было открыто. Откройте команду «Управление dsh» еще раз, чтобы просмотреть текущее состояние.",
-		cliCommandOwnershipError: "Регистрация команд или резервное копирование изменены. Ни одна несвязанная команда не была удалена.",
+		cliCommandOtherKept: "Другие установки команды оставлены без изменений.",
+		cliCommandBackupKept: "Предыдущий лаунчер сохранен по пути: {path}",
+		cliCommandChanged: "Пока это диалоговое окно было открыто, изменилась команда или PATH. Откройте «Управление командой dsh» еще раз, чтобы проверить текущее состояние.",
+		cliCommandOwnershipError: "Регистрация команды или резервная копия изменилась. Ни одна посторонняя команда не была удалена.",
 		cliCommandFailed: "Не удалось обновить команду. Убедитесь, что приложение установлено и место назначения доступно для записи, затем повторите попытку.",
 		application: "Приложение",
 		fileMenu: "Файл",
+		minimizeWindow: "Свернуть",
+		toggleMaximize: "Развернуть или восстановить",
+		closeWindow: "Закрыть",
 		closePage: "Закрыть страницу или окно",
 		aboutMenu: "О DeepSeek Harness",
 		settingsMenu: "Настройки…",
 		aboutProduct: "DeepSeek Harness",
 		aboutVersion: "Версия V{version}",
 		hideApplication: "Скрыть DeepSeek Harness",
-		hideOtherApplications: "Скрыть других",
+		hideOtherApplications: "Скрыть остальные",
 		showAllApplications: "Показать все",
 		substitutionsMenu: "Замены",
 		speechMenu: "Речь",
@@ -20263,7 +20815,7 @@ const dictionaries = {
 		quitActiveAndScheduledTasks: "Выполнение задач будет прервано, а запланированные задачи не будут выполняться, пока приложение закрыто.",
 		backgroundNoticeBody: "Выполнение задач продолжится. Вы можете снова открыть окно из системного трея.",
 		backgroundNoticeConfirm: "Подтвердить",
-		edit: "Редактировать",
+		edit: "Правка",
 		menuBar: "Меню приложения",
 		delete: "Удалить",
 		undo: "Отменить",
@@ -20271,11 +20823,11 @@ const dictionaries = {
 		cut: "Вырезать",
 		copy: "Копировать",
 		paste: "Вставить",
-		selectAll: "Выбрать все",
-		startupFailed: "DeepSeek Harness недоступен.",
-		fatalSummary: "Приложение не могло запуститься или неожиданно остановилось.",
-		startupAddressInUse: "Другой экземпляр DSH (например, веб-приложение dsh или настольное приложение) запущен. Они не могут начаться одновременно. Закройте другой работающий экземпляр DSH, а затем перезапустите.",
-		diagnosticTruncated: "… Подробности об ошибках сокращены.",
+		selectAll: "Выделить всё",
+		startupFailed: "DeepSeek Harness недоступен",
+		fatalSummary: "Приложение не смогло запуститься или неожиданно остановилось.",
+		startupAddressInUse: "Уже запущен другой экземпляр DSH (например, dsh web или настольное приложение). Одновременный запуск невозможен. Закройте другой работающий экземпляр DSH, затем перезапустите приложение.",
+		diagnosticTruncated: "… Подробности об ошибке сокращены.",
 		reportWrittenTo: "Диагностический отчет: {path}",
 		getDiagnosticReport: "Получить диагностический отчет",
 		reportPending: "Диагностический отчет еще сохраняется. Выберите «Получить диагностический отчет», чтобы проверить еще раз.",
@@ -20286,14 +20838,31 @@ const dictionaries = {
 		exitApplication: "Выход",
 		restartApplication: "Перезапустить",
 		recoveryOperationFailed: "Операция восстановления не удалась",
-		disableThirdPartyPlugins: "Отключите сторонние плагины, создайте резервную копию патча профиля и перезапустите.",
+		disableThirdPartyPlugins: "Отключить сторонние плагины, создать резервную копию патча профиля и перезапустить",
+		credentialsInvalidSummary: "Сохраненный файл учетных данных недействителен, поэтому приложение не может запуститься.",
+		credentialsFile: "Файл: {path}",
+		credentialsReason: "Причина: {reason}",
+		credentialsReasonSyntax: "синтаксическая ошибка рядом со строкой {line}, столбцом {column}",
+		credentialsReasonVersion: "версия файла не поддерживается этим приложением; возможно, его записала более новая версия",
+		credentialsReasonEntry: "запись {key} в разделе {section} недопустима",
+		credentialsReasonEntryAt: "имя записи в строке {line} раздела {section} недопустимо",
+		credentialsReasonContent: "содержимое не соответствует формату файла учетных данных",
+		credentialsRecoveryAdvice: "Сбросьте учетные данные и настройте их заново или выйдите, исправьте файл и снова откройте приложение. Ваши задачи не затрагиваются.",
+		showCredentialsFile: "Показать файл учетных данных",
+		credentialsRevealFailed: "Не удалось открыть папку с файлом. Найдите файл по указанному ниже пути.",
+		resetCredentials: "Сбросить и перезапустить",
+		resetCredentialsTitle: "Сброс учетных данных",
+		resetCredentialsQuestion: "Сбросить сохраненные учетные данные и перезапустить?",
+		resetCredentialsDetail: "Текущий файл будет переименован в резервную копию, имя которой начинается с {name}.bak-, и останется в той же папке. Ничего не удаляется.\n\nПосле перезапуска войдите снова и заново введите ключ API для каждого провайдера моделей.\n\nЗадачи, сессии и другие настройки не затрагиваются.",
+		resetCredentialsConfirm: "Подтвердить",
+		retryCredentialsReset: "Повторить",
 		welcomeTitle: "DeepSeek Harness",
 		welcomeBrand: "DeepSeek Harness",
 		welcomeTaglineBefore: "Добро пожаловать в ",
 		welcomeTaglineBrand: "DeepSeek Harness",
 		welcomeTaglineAfter: "",
 		welcomeDescription: "Развивайте потенциал. Исследуйте интеллект.",
-		welcomeAuthStarting: "Открытие входа в систему…",
+		welcomeAuthStarting: "Открытие страницы входа…",
 		welcomeAuthWaiting: "Браузер не открылся автоматически?",
 		welcomeAuthWaitingDescription: "Скопируйте ссылку для входа и откройте ее в браузере, чтобы войти.",
 		welcomeAuthExchanging: "Завершение входа…",
@@ -20304,25 +20873,26 @@ const dictionaries = {
 		welcomeAuthCopied: "Скопировано",
 		welcomeAuthCopyFailed: "Не удалось скопировать. Попробуйте еще раз.",
 		welcomeAuthCancel: "Отмена",
-		welcomeAuthRetry: "Войдите снова",
+		welcomeAuthRetry: "Войти снова",
 		welcomeSignIn: "Войти",
 		welcomeApiKey: "Добавить ключ API",
-		welcomeKeyTitle: "Добавьте ключ API, чтобы начать работу.",
-		welcomeKeyDescription: "Настройте официальные модели DeepSeek, чтобы начать использовать Harness.",
+		welcomeKeyTitle: "Добавьте ключ API, чтобы начать работу",
+		welcomeKeyDescription: "Настройте официальные модели DeepSeek, чтобы начать использовать Harness",
 		welcomeKeyPlaceholder: "Введите ключ API",
 		welcomeKeySave: "Сохранить и продолжить",
 		welcomeKeyLater: "Настроить позже",
-		welcomeKeyBack: "Вернуться для входа в систему",
-		welcomeSessionExpired: "Вы вышли из своей учетной записи, пожалуйста, войдите снова.",
+		welcomeKeyBack: "Вернуться ко входу",
+		welcomeSessionExpired: "Срок действия входа истек. Пожалуйста, войдите снова.",
+		welcomeCredentialsReset: "Учетные данные сброшены. Войдите или добавьте ключ API, чтобы продолжить.",
 		welcomeKeyBlank: "Введите ключ API.",
-		welcomeKeyInvalid: "Введите сам ключ API без кавычек, пробелов и присвоения переменной среды.",
+		welcomeKeyInvalid: "Введите сам ключ API без кавычек, пробелов и присвоения переменной окружения.",
 		welcomeKeyFailed: "Не удалось сохранить ключ API. Пожалуйста, попробуйте еще раз.",
-		welcomeContinueFailed: "Не удалось открыть рабочую область. Пожалуйста, попробуйте еще раз.",
+		welcomeContinueFailed: "Не удалось открыть рабочее пространство. Пожалуйста, попробуйте еще раз.",
 		checkUpdatesMenu: "Проверить наличие обновлений…",
 		reloadPageMenu: "Обновить страницу",
 		toggleDevToolsMenu: "Инструменты разработчика",
-		restartAppHostMenu: "Перезапустите приложение и хост.",
-		updateConfigurationFailed: "Не удалось применить настройки обновления. Исправьте файл и перезапустите приложение или выберите канал в настройках.",
+		restartAppHostMenu: "Перезапустить приложение и хост",
+		updateConfigurationFailed: "Не удалось применить настройки обновления. Исправьте файл настроек и перезапустите приложение или выберите канал обновлений в настройках.",
 		updateConfigurationRead: "Ошибка файла настроек; обновления приостановлены",
 		updateConfigurationFormat: "Ошибка файла настроек; обновления приостановлены",
 		updateConfigurationChannel: "Ошибка файла настроек; обновления приостановлены",
@@ -20330,7 +20900,7 @@ const dictionaries = {
 		updateReloadSettings: "Перечитать настройки",
 		updateConfigurationDetails: "Проверить настройки",
 		updateShowSettingsFile: "Показать файл настроек",
-		updateCheckFailedTitle: "Проверка обновления не удалась",
+		updateCheckFailedTitle: "Проверка обновлений не удалась",
 		updateCheckFailed: "Не удалось проверить наличие обновлений. Пожалуйста, повторите попытку позже.",
 		updateDownloadFailed: "Не удалось загрузить обновление. Пожалуйста, попробуйте еще раз.",
 		updateDownloadSpaceFailed: "Недостаточно места для загрузки обновления. Освободите место и повторите попытку.",
@@ -20341,12 +20911,12 @@ const dictionaries = {
 		updateDownloadNetworkFailed: "Не удалось загрузить обновление. Проверьте подключение и повторите попытку.",
 		updateInstallNetworkFailed: "Не удалось установить обновление. Проверьте подключение и повторите попытку.",
 		unknownError: "Неизвестная ошибка",
-		updateCheckTitle: "Проверьте наличие обновлений",
-		updateCurrentDetail: "Текущая версия: {version}.",
+		updateCheckTitle: "Проверка обновлений",
+		updateCurrentDetail: "Текущая версия: {version}",
 		updateCurrent: "У вас последняя версия.",
 		updateChecking: "Проверка обновлений…",
 		updateDownload: "Скачать обновление",
-		updateDownloadedTitle: "Версия {version} готова к установке.",
+		updateDownloadedTitle: "Версия {version} готова к установке",
 		updateDownloadedDetail: "Приложение закроется во время обновления и автоматически откроется после его завершения.",
 		updateDownloadedDetailWindows: "Приложение временно закроется во время обновления и автоматически откроется после его завершения.\n\nОбновление может занять некоторое время. Пожалуйста, подождите и не запускайте приложение снова во время установки.",
 		updateClose: "Закрыть",
@@ -20355,33 +20925,35 @@ const dictionaries = {
 		updateDownloadInProgress: "Загрузка обновления",
 		updateDownloadDetail: "Обновление загружается в фоновом режиме. Вы можете продолжать пользоваться приложением.",
 		updateDownloading: "Загрузка {percent}%…",
-		updateVerifying: "Проверка файлов обновлений…",
+		updateVerifying: "Проверка файлов обновления…",
 		updateInstalling: "Подготовка к перезапуску…",
 		updateRetry: "Повторить обновление",
-		updateActiveTasks: "Задачи еще выполняются",
-		updateActiveTasksDetail: "Обновление остановит выполняемые задачи и перезапустит приложение. Продолжать?",
-		updateStopTasks: "Остановить задачи и обновить",
-		updateTasksChanged: "Начались новые задачи. Подтвердите еще раз, чтобы остановить выполнение задач и выполнить обновление.",
-		updateTasksUnavailable: "Статус задачи недоступен. Попробуйте обновить еще раз, когда рабочая область будет готова.",
+		updateActiveTasks: "Есть активные сессии",
+		updateActiveTasksDetail: "Обновление прервёт активные сессии и перезапустит приложение. Продолжить?",
+		updateStopTasks: "Прервать сессии и обновить",
+		updateBackgroundTasks: "Есть активные фоновые задачи",
+		updateBackgroundTasksDetail: "Обновление остановит фоновые задачи и перезапустит приложение. Продолжить?",
+		updateContinue: "Продолжить обновление",
+		updateTasksUnavailable: "Статус задач недоступен. Повторите попытку обновления, когда рабочее пространство будет готово.",
 		updateFullscreenTimeout: "Не удалось выйти из полноэкранного режима. Выйдите из полноэкранного режима и повторите попытку обновления.",
 		updateStopFailed: "Не удалось безопасно остановить задачи. Обновление не установлено. Пожалуйста, повторите попытку позже.",
 		updateTechnicalDetails: "Посмотреть технические подробности",
-		updateTitle: "DeepSeek Harness Обновление",
-		updateAvailable: "Доступна новая версия: {version}.",
+		updateTitle: "Обновление DeepSeek Harness",
+		updateAvailable: "Доступна новая версия: {version}",
 		updateDetail: "После завершения загрузки вы можете установить обновление и перезапустить приложение.",
 		installAndRestart: "Установить и перезапустить",
 		later: "Позже",
 		updateFailedTitle: "Обновление не выполнено",
-		mandatoryTitle: "Обновите, чтобы продолжить",
-		mandatoryDetail: "Эта версия больше не поддерживается. Обновите, чтобы продолжить. Выполняемые задачи будут продолжать выполняться до тех пор, пока вы не подтвердите установку и не перезапустите.",
+		mandatoryTitle: "Обновите приложение, чтобы продолжить",
+		mandatoryDetail: "Эта версия больше не поддерживается. Обновите приложение, чтобы продолжить. Запущенные задачи продолжат выполняться, пока вы не подтвердите установку и перезапуск.",
 		mandatoryUnavailable: "Не удалось проверить требования к обновлению. Пожалуйста, повторите попытку позже.",
-		policyLoginTitle: "Войдите в тестовую среду",
+		policyLoginTitle: "Вход в тестовую среду",
 		policyLoginRequired: "Войдите в систему с помощью Feishu, чтобы проверить требования к обновлению для этой тестовой сборки. При входе в систему обновление не загружается и не устанавливается.",
 		policyLogin: "Войти через Feishu",
 		policyLoginFailed: "Вход в Feishu не завершен. Пожалуйста, попробуйте еще раз.",
 		policyLoginLoading: "Загрузка страницы входа…",
 		mandatoryNoRelease: "Совместимое обновление не найдено. Проверьте еще раз или обратитесь в службу поддержки.",
-		mandatoryRefresh: "Проверьте еще раз",
+		mandatoryRefresh: "Проверить еще раз",
 		mandatoryPage: "Скачать с официального сайта",
 		mandatoryCopy: "Скопировать ссылку для скачивания",
 		mandatoryPageFailed: "Не удалось открыть официальную страницу загрузки. Скопируйте ссылку и откройте ее в браузере.",
@@ -20391,7 +20963,7 @@ const dictionaries = {
 		mandatoryReady: "Обновление готово",
 		mandatoryVersion: "Новая версия: {version}",
 		mandatoryReadyDetail: "Приложение закроется во время обновления и автоматически откроется после его завершения.",
-		mandatoryDeferred: "Выполняемые задачи будут продолжать выполняться. Завершите обновление, прежде чем снова использовать приложение.",
+		mandatoryDeferred: "Запущенные задачи продолжат выполняться. Завершите обновление, прежде чем снова использовать приложение.",
 		mandatoryContinue: "Продолжить обновление",
 		mandatoryInspecting: "Проверка задач…",
 		mandatoryStopping: "Остановка задач…",
@@ -20399,34 +20971,41 @@ const dictionaries = {
 		mandatoryDownloadFailed: "Файлы обновления не удалось загрузить или подготовить. Пожалуйста, повторите попытку.",
 		mandatoryInstallFailed: "Обновление не установлено. Проверьте задачи еще раз и повторите попытку.",
 		mandatoryOpenHelp: "Страница не открылась?",
-		mandatoryReopen: "Откройте официальную страницу загрузки еще раз.",
+		mandatoryReopen: "Снова открыть официальную страницу загрузки",
 		mandatoryCopied: "Ссылка скопирована",
-		mandatoryCopyFailed: "Не удалось скопировать ссылку. Выделите и скопируйте его ниже.",
+		mandatoryCopyFailed: "Не удалось скопировать ссылку. Выделите и скопируйте ее ниже.",
 		mandatoryAddress: "Ссылка для скачивания",
-		mandatoryNotification: "Вернитесь в приложение, чтобы подтвердить установку и перезапустить."
+		mandatoryNotification: "Вернитесь в приложение, чтобы подтвердить установку и перезапуск."
 	},
 	pt: {
 		cliCommandMenu: "Gerenciar comando dsh…",
 		cliCommandTitle: "Gerenciar comando dsh",
-		cliCommandLocation: "Comando da área de trabalho: {path}",
+		cliCommandAppImage: "AppImage: {path}\n\nSe mover ou renomear o AppImage, inicie-o uma vez no novo local.",
+		cliCommandImageConflict: "Não foi possível instalar o comando dsh",
+		cliCommandMoveImage: "O AppImage ocupa ~/.local/bin/dsh. Mova ou renomeie o arquivo e abra o aplicativo novamente.",
+		cliCommandRegistration: "O iniciador está indisponível.",
+		cliCommandRestoreEntry: "Reinicie o aplicativo e tente novamente.",
+		cliCommandEntryOccupied: "O caminho do iniciador está ocupado. Verifique {path}.",
+		cliCommandPathHint: "Se dsh não for encontrado, adicione ~/.local/bin ao PATH.",
+		cliCommandLocation: "Local de instalação: {path}",
 		cliCommandSelected: "Comando dsh atual: {path}",
 		cliCommandTarget: "Alvo atual do iniciador: {path}",
-		cliCommandShadowed: "Outro dsh tem precedência. Remova ou reordene essa instalação para usar o comando Desktop por padrão. Você também pode executar o comando Desktop pelo caminho completo.",
+		cliCommandShadowed: "Outro dsh tem precedência. Remova ou reordene essa instalação para usar o comando dsh por padrão. Você também pode executar o comando dsh pelo caminho completo.",
 		cliCommandSelectionUnknown: "Seu comando shell não pôde ser verificado. Um alias ou outra instalação do dsh pode ter precedência.",
-		cliCommandInstalled: "O comando Desktop está instalado.",
-		cliCommandNotInstalled: "Adicione o comando Desktop ao seu terminal.",
-		cliCommandBroken: "O comando Desktop precisa de reparo.",
+		cliCommandInstalled: "O comando dsh está instalado.",
+		cliCommandNotInstalled: "Adicione o comando dsh ao seu terminal.",
+		cliCommandBroken: "O comando dsh precisa de reparo.",
 		cliCommandInstall: "Instalar",
 		cliCommandRepair: "Reparar",
 		cliCommandRemove: "Remover",
 		cliCommandClose: "Fechar",
-		cliCommandSwitch: "Continuar com o comando Desktop?",
+		cliCommandSwitch: "Mudar para o comando dsh deste aplicativo?",
 		cliCommandPreserve: "Um comando existente será preservado. Outras instalações e arquivos de inicialização do shell não serão alterados.",
 		cliCommandContinue: "Continuar",
 		cliCommandInstallApp: "Instale o Desktop na pasta Aplicativos antes de gerenciar o comando dsh.",
 		cliCommandUpdating: "Uma atualização está sendo instalada. Gerencie o comando após a conclusão da instalação.",
 		cliCommandNewTerminal: "Abra um novo terminal e execute dsh --version.",
-		cliCommandRemoved: "Registro de comando da área de trabalho removido.",
+		cliCommandRemoved: "Registro do comando dsh removido.",
 		cliCommandPreviousRestored: "O inicializador anterior foi restaurado.",
 		cliCommandOtherKept: "Outras instalações de comando foram mantidas.",
 		cliCommandBackupKept: "Um inicializador anterior é preservado em: {path}",
@@ -20435,6 +21014,9 @@ const dictionaries = {
 		cliCommandFailed: "O comando não pôde ser atualizado. Verifique se o aplicativo está instalado e se o destino é gravável e tente novamente.",
 		application: "Aplicativo",
 		fileMenu: "Arquivo",
+		minimizeWindow: "Minimizar",
+		toggleMaximize: "Maximizar ou restaurar",
+		closeWindow: "Fechar",
 		closePage: "Fechar página ou janela",
 		aboutMenu: "Sobre DeepSeek Harness",
 		settingsMenu: "Configurações…",
@@ -20479,6 +21061,23 @@ const dictionaries = {
 		restartApplication: "Reiniciar",
 		recoveryOperationFailed: "A operação de recuperação falhou",
 		disableThirdPartyPlugins: "Desative plug-ins de terceiros, faça backup do patch do perfil e reinicie",
+		credentialsInvalidSummary: "O arquivo de credenciais salvo é inválido, portanto o aplicativo não pode ser iniciado.",
+		credentialsFile: "Arquivo: {path}",
+		credentialsReason: "Motivo: {reason}",
+		credentialsReasonSyntax: "erro de sintaxe próximo à linha {line}, coluna {column}",
+		credentialsReasonVersion: "a versão do arquivo não é uma que este aplicativo lê; uma versão mais recente pode tê-lo gravado",
+		credentialsReasonEntry: "a entrada {key} em {section} não é válida",
+		credentialsReasonEntryAt: "o nome da entrada na linha {line} em {section} não é válido",
+		credentialsReasonContent: "o conteúdo não está no formato do arquivo de credenciais",
+		credentialsRecoveryAdvice: "Redefina as credenciais e configure-as novamente, ou saia, corrija o arquivo e abra o aplicativo de novo. Suas tarefas não são afetadas.",
+		showCredentialsFile: "Mostrar arquivo de credenciais",
+		credentialsRevealFailed: "Não foi possível abrir o local do arquivo. Use o caminho abaixo para encontrar o arquivo.",
+		resetCredentials: "Redefinir e reiniciar",
+		resetCredentialsTitle: "Redefinir credenciais",
+		resetCredentialsQuestion: "Redefinir as credenciais salvas e reiniciar?",
+		resetCredentialsDetail: "O arquivo atual é renomeado para um backup cujo nome começa com {name}.bak- e permanece na mesma pasta. Nada é excluído.\n\nApós reiniciar, faça login novamente e insira de novo a chave API de cada provedor de modelos.\n\nTarefas, sessões e outras configurações não são afetadas.",
+		resetCredentialsConfirm: "Confirmar",
+		retryCredentialsReset: "Tentar novamente",
 		welcomeTitle: "DeepSeek Harness",
 		welcomeBrand: "DeepSeek Harness",
 		welcomeTaglineBefore: "Bem-vindo ao ",
@@ -20506,6 +21105,7 @@ const dictionaries = {
 		welcomeKeyLater: "Configurar mais tarde",
 		welcomeKeyBack: "Voltar para fazer login",
 		welcomeSessionExpired: "Você saiu da sua conta, faça login novamente.",
+		welcomeCredentialsReset: "As credenciais foram redefinidas. Faça login ou adicione uma chave API para continuar.",
 		welcomeKeyBlank: "Insira uma chave API.",
 		welcomeKeyInvalid: "Insira a própria chave API, sem aspas, espaços ou atribuição de variável de ambiente.",
 		welcomeKeyFailed: "Não foi possível salvar a chave API. Por favor, tente novamente.",
@@ -20550,10 +21150,12 @@ const dictionaries = {
 		updateVerifying: "Verificando arquivos de atualização…",
 		updateInstalling: "Preparando para reiniciar…",
 		updateRetry: "Tentar atualizar novamente",
-		updateActiveTasks: "As tarefas ainda estão em andamento",
-		updateActiveTasksDetail: "A atualização interromperá as tarefas em andamento e reiniciará o aplicativo. Continuar?",
-		updateStopTasks: "Pare tarefas e atualize",
-		updateTasksChanged: "Novas tarefas foram iniciadas. Confirme novamente para interromper as tarefas e atualizar.",
+		updateActiveTasks: "Há sessões em andamento",
+		updateActiveTasksDetail: "A atualização interromperá as sessões em andamento e reiniciará o aplicativo. Continuar?",
+		updateStopTasks: "Interromper sessões e atualizar",
+		updateBackgroundTasks: "Há tarefas em segundo plano em execução",
+		updateBackgroundTasksDetail: "A atualização interromperá as tarefas em segundo plano e reiniciará o aplicativo. Continuar?",
+		updateContinue: "Continuar atualização",
 		updateTasksUnavailable: "O status da tarefa não está disponível. Tente atualizar novamente quando o espaço de trabalho estiver pronto.",
 		updateFullscreenTimeout: "Não foi possível sair da tela cheia. Saia da tela inteira e tente atualizar novamente.",
 		updateStopFailed: "Não foi possível interromper as tarefas com segurança. A atualização não foi instalada. Por favor, tente novamente mais tarde.",
@@ -20645,6 +21247,24 @@ function desktopUpdateReadyConfirmation(messages, version, platform) {
 		detail: platform === "win32" ? messages.updateDownloadedDetailWindows : messages.updateDownloadedDetail
 	};
 }
+/**
+* @param messages - Shell translations shared by both update prompts.
+* @param work - Host inspection result, with sessions taking precedence.
+* @returns The interruption warning, or undefined for the normal restart prompt.
+*/
+function desktopUpdateWarning(messages, work) {
+	if (work === null) return void 0;
+	if (work === "background") return {
+		message: messages.updateBackgroundTasks,
+		detail: messages.updateBackgroundTasksDetail,
+		primary: messages.updateContinue
+	};
+	return {
+		message: messages.updateActiveTasks,
+		detail: messages.updateActiveTasksDetail,
+		primary: messages.updateStopTasks
+	};
+}
 //#endregion
 //#region lib/types/single-instance.js
 /** Electron single-instance ownership before any Desktop profile lifecycle begins. */
@@ -20652,14 +21272,17 @@ function desktopUpdateReadyConfirmation(messages, version, platform) {
 * Claim the process-lifetime Desktop lock and route later launches to the owner.
 * @param application - Electron application singleton.
 * @param focusOwner - focus or recreate the primary window after a later launch.
+* @param launch - Optional AppImage identity forwarded to the owner.
 * @returns true only in the process that may access the Desktop profile.
 */
-function claimDesktopSingleInstance(application, focusOwner) {
-	if (!application.requestSingleInstanceLock()) {
+function claimDesktopSingleInstance(application, focusOwner, launch) {
+	if (!(launch ? application.requestSingleInstanceLock(launch) : application.requestSingleInstanceLock())) {
 		application.quit();
 		return false;
 	}
-	application.on("second-instance", focusOwner);
+	application.on("second-instance", (_event, _argv, _cwd, data) => {
+		focusOwner(data);
+	});
 	return true;
 }
 //#endregion
@@ -21337,6 +21960,7 @@ function parseState(value, platform) {
 		available: value.available,
 		destination,
 		launcher,
+		...platform === "linux" && (value.registrationError === "ENOENT" || value.registrationError === "EINVAL") ? { registrationError: value.registrationError } : {},
 		occupied: platform === "win32" ? typeof value.activeCommand === "string" : value.kind !== "missing",
 		...typeof value.target === "string" ? { target: value.target } : {},
 		...typeof value.activeCommand === "string" ? { activeCommand: value.activeCommand } : {},
@@ -21345,7 +21969,7 @@ function parseState(value, platform) {
 	};
 }
 function format(text, path) {
-	return text.replace("{path}", path);
+	return text.replace("{path}", () => path);
 }
 function sameCommand(left, right, platform) {
 	return platform === "win32" ? win32.normalize(left).toLowerCase() === win32.normalize(right).toLowerCase() : normalize(left) === normalize(right);
@@ -21361,6 +21985,7 @@ function presentCommandManagement(state, messages, platform) {
 	const other = state.activeCommand !== void 0 && !sameCommand(state.activeCommand, state.destination, platform);
 	const detail = [
 		format(messages.cliCommandLocation, state.destination),
+		...platform === "linux" && state.appImage ? [format(messages.cliCommandAppImage, state.appImage)] : [],
 		...state.activeCommand === void 0 ? [] : [format(messages.cliCommandSelected, state.activeCommand)],
 		...state.target === void 0 ? [] : [format(messages.cliCommandTarget, state.target)],
 		...other ? [messages.cliCommandShadowed] : [],
@@ -21383,10 +22008,14 @@ function presentCommandManagement(state, messages, platform) {
 async function shellCommand() {
 	const shell = userInfo().shell;
 	if (shell === null) return { selectionUnknown: true };
-	const { stdout } = await promisify(execFile)(shell, ["-ilc", "printf '\\0DSH_COMMAND\\0'; command -v dsh; printf '\\0'"], {
+	const query = promisify(execFile)(shell, ["-ilc", "printf '\\0DSH_COMMAND\\0'; command -v dsh; printf '\\0'"], {
+		env: scrubbedParentEnv(),
 		timeout: 5e3,
+		killSignal: "SIGKILL",
 		maxBuffer: 65536
 	});
+	query.child.stdin?.end();
+	const { stdout } = await query;
 	const value = stdout.split("\0DSH_COMMAND\0")[1]?.split("\0")[0]?.trim();
 	if (value === void 0) return { selectionUnknown: true };
 	if (value === "") return {};
@@ -21452,7 +22081,7 @@ var DesktopCommandManager = class {
 	}
 	async inspect() {
 		const state = await this.worker("inspect");
-		if (process.platform !== "darwin") return state;
+		if (state.registrationError || process.platform !== "darwin" && process.platform !== "linux") return state;
 		try {
 			return {
 				...state,
@@ -21487,9 +22116,31 @@ var DesktopCommandManager = class {
 		}
 		try {
 			const state = await this.inspect();
-			const choice = await this.options.show(presentCommandManagement(state, messages, process.platform));
+			let operation;
+			if (state.registrationError) {
+				console.warn("Cannot read the AppImage launcher link.", state.registrationError, state.launcher);
+				const detail = state.registrationError === "EINVAL" ? format(messages.cliCommandEntryOccupied, state.launcher) : messages.cliCommandRestoreEntry;
+				const choice = await this.options.show({
+					type: "warning",
+					title: messages.cliCommandTitle,
+					message: messages.cliCommandRegistration,
+					detail,
+					buttons: state.managed ? [messages.cliCommandClose, messages.cliCommandRemove] : [messages.cliCommandClose],
+					defaultId: 0,
+					cancelId: 0
+				});
+				if (state.managed && choice.response === 1) operation = "remove";
+			} else {
+				const choice = await this.options.show(presentCommandManagement({
+					...state,
+					...process.platform === "linux" && process.env.APPIMAGE ? { appImage: process.env.APPIMAGE } : {}
+				}, messages, process.platform));
+				if (state.managed) {
+					if (choice.response === 1) operation = "install";
+					if (choice.response === 2) operation = "remove";
+				} else if (choice.response === 0) operation = "install";
+			}
 			if (this.options.isQuitting()) return;
-			const operation = state.managed ? choice.response === 1 ? "install" : choice.response === 2 ? "remove" : void 0 : choice.response === 0 ? "install" : void 0;
 			if (operation === void 0) return;
 			const ownsSelection = state.managed && (state.activeCommand === void 0 || sameCommand(state.activeCommand, state.destination, process.platform));
 			if (operation === "install" && (state.selectionUnknown || !ownsSelection && (state.occupied || state.activeCommand !== void 0))) {
@@ -21513,7 +22164,12 @@ var DesktopCommandManager = class {
 				message: operation === "remove" ? messages.cliCommandRemoved : messages.cliCommandInstalled,
 				detail: [
 					operation === "install" ? messages.cliCommandNewTerminal : state.backup !== void 0 && state.managed ? messages.cliCommandPreviousRestored : messages.cliCommandOtherKept,
-					...shadowed && operation === "install" && current.activeCommand !== void 0 ? [format(messages.cliCommandSelected, current.activeCommand), messages.cliCommandShadowed] : [],
+					...process.platform === "linux" && operation === "install" && !current.activeCommand ? [messages.cliCommandPathHint] : [],
+					...shadowed && operation === "install" && current.activeCommand !== void 0 ? [
+						format(messages.cliCommandLocation, current.destination),
+						format(messages.cliCommandSelected, current.activeCommand),
+						messages.cliCommandShadowed
+					] : [],
 					...current.selectionUnknown && operation === "install" ? [messages.cliCommandSelectionUnknown] : [],
 					...result.preservedBackup === void 0 ? [] : [format(messages.cliCommandBackupKept, result.preservedBackup)]
 				].join("\n\n"),
@@ -21523,6 +22179,29 @@ var DesktopCommandManager = class {
 			if (this.options.isQuitting()) return;
 			const code = error instanceof CommandWorkerError ? error.code : "EIO";
 			if (code === "ECANCELED") return;
+			if (error instanceof CommandWorkerError && (code === "ELAUNCHERCONFLICT" || code === "ENOREGISTRATION")) {
+				console.warn("AppImage launcher changed during command installation.", code, error.message);
+				await this.options.show({
+					type: "warning",
+					title: messages.cliCommandTitle,
+					message: messages.cliCommandRegistration,
+					detail: code === "ELAUNCHERCONFLICT" ? format(messages.cliCommandEntryOccupied, error.message) : messages.cliCommandRestoreEntry,
+					buttons: [messages.updateAcknowledge],
+					cancelId: 0
+				});
+				return;
+			}
+			if (code === "EIMAGECONFLICT") {
+				await this.options.show({
+					type: "warning",
+					title: messages.cliCommandTitle,
+					message: messages.cliCommandImageConflict,
+					detail: messages.cliCommandMoveImage,
+					buttons: [messages.updateAcknowledge],
+					cancelId: 0
+				});
+				return;
+			}
 			await this.options.show({
 				type: "error",
 				title: messages.cliCommandTitle,
@@ -21651,6 +22330,22 @@ async function forwardWebRequest(request, host, cookie) {
 //#endregion
 //#region lib/types/fatal-recovery.js
 /** Native recovery for the first fatal failure in one Desktop process. */
+/**
+* Argument of the process a credentials reset relaunches, so its welcome entry says once why no credential is stored.
+* Every relaunch computes its arguments with {@link relaunchArguments}, which keeps it out of every later process.
+*/
+const CREDENTIALS_RESET_ARGUMENT = "--credentials-reset";
+/**
+* Arguments for `app.relaunch`. Electron passes the current arguments on by default, which would carry the
+* reset notice into a restart that reset nothing.
+* @param argv - `process.argv` of the current process.
+* @param notice - What the restarted application should tell the person, when this restart follows a recovery that changed their data.
+* @returns The current arguments after the executable, without the reset notice unless `notice` asks for it.
+*/
+function relaunchArguments(argv, notice) {
+	const inherited = argv.slice(1).filter((argument) => argument !== CREDENTIALS_RESET_ARGUMENT);
+	return notice === void 0 ? inherited : [...inherited, CREDENTIALS_RESET_ARGUMENT];
+}
 /** Upper bound on waiting for the crash report before the dialog opens. */
 const CRASH_REPORT_WAIT_MS = 1e3;
 /** The dialog's `detail` budget in characters, within which the native message box stays readable. */
@@ -21658,8 +22353,8 @@ const DETAIL_BUDGET = 1200;
 /** At most eight error-tail lines; status, advice and truncation notice share the detail character budget.
 * The message heading has its own field.
 */
-function dialogDetail(error, messages, reportState) {
-	const advice = `\n\n${messages.startupReinstallAdvice}`;
+function dialogDetail(error, messages, reportState, adviceText) {
+	const advice = adviceText === void 0 ? "" : `\n\n${adviceText}`;
 	const report = reportLine(messages, reportState);
 	const tail = error.split(/\r\n|[\n\r\u2028\u2029]/u).slice(-8).join("\n");
 	const budget = DETAIL_BUDGET - advice.length - report.length - messages.diagnosticTruncated.length - 1;
@@ -21671,6 +22366,85 @@ function reportLine(messages, state) {
 	if (state.kind === "failed") return `\n${messages.reportUnavailable}`;
 	return `\n${formatDesktopMessage(messages.reportWrittenTo, { path: state.path })}`;
 }
+/** The rejection reason in the dialog's language. An entry name reaches here only after it matched its section's grammar. */
+function credentialsReason(issue, messages) {
+	switch (issue.kind) {
+		case "syntax": return issue.line === void 0 || issue.column === void 0 ? messages.credentialsReasonContent : formatDesktopMessage(messages.credentialsReasonSyntax, {
+			line: String(issue.line),
+			column: String(issue.column)
+		});
+		case "version": return messages.credentialsReasonVersion;
+		case "entry":
+			if (issue.key !== void 0) return formatDesktopMessage(messages.credentialsReasonEntry, {
+				section: issue.section,
+				key: JSON.stringify(issue.key)
+			});
+			if (issue.line !== void 0) return formatDesktopMessage(messages.credentialsReasonEntryAt, {
+				section: issue.section,
+				line: String(issue.line)
+			});
+			return messages.credentialsReasonContent;
+		case "content": return messages.credentialsReasonContent;
+		default: return assertNever(issue);
+	}
+}
+/** Where the rejected document is, why it was rejected, and the two ways out. */
+function credentialsDetail(failure, messages, reportState) {
+	return [
+		formatDesktopMessage(messages.credentialsFile, { path: failure.path }),
+		formatDesktopMessage(messages.credentialsReason, { reason: credentialsReason(failure.issue, messages) }),
+		"",
+		messages.credentialsRecoveryAdvice
+	].join("\n") + reportLine(messages, reportState);
+}
+/**
+* Order for `dialog.showMessageBox` of buttons listed as they appear on screen from the leading edge.
+* macOS lays an alert's buttons out from the trailing edge, so it receives them reversed.
+*/
+function messageBoxOrder(onScreen) {
+	return process.platform === "darwin" ? [...onScreen].reverse() : [...onScreen];
+}
+/**
+* The buttons a failure offers. A rejected credentials document has no restart button: restarting with the
+* document unchanged fails the same way. Its default button resets the credentials, after a confirmation, and
+* comes first on screen; once a reset has failed that button retries it without asking again.
+* @param kind - which recovery the dialog offers.
+* @param report - whether the diagnostic report can still be retrieved.
+*/
+function recoveryChoices(kind, report) {
+	if (kind === "credentials" || kind === "credentials-reset-failed") {
+		const primary = kind === "credentials" ? "reset-credentials" : "retry-credentials-reset";
+		const onScreen = [primary, "reveal-credentials"];
+		if (report) onScreen.push("report");
+		onScreen.push("exit");
+		const actions = messageBoxOrder(onScreen);
+		return {
+			actions,
+			defaultId: actions.indexOf(primary),
+			cancelId: actions.indexOf("exit")
+		};
+	}
+	const actions = kind === "address-in-use" ? ["exit", "restart"] : [
+		"exit",
+		"restart",
+		"disable-plugins"
+	];
+	if (report) actions.push("report");
+	return {
+		actions,
+		defaultId: 1,
+		cancelId: 0
+	};
+}
+const ACTION_LABELS = {
+	"exit": "exitApplication",
+	"restart": "restartApplication",
+	"disable-plugins": "disableThirdPartyPlugins",
+	"reveal-credentials": "showCredentialsFile",
+	"reset-credentials": "resetCredentials",
+	"retry-credentials-reset": "retryCredentialsReset",
+	"report": "getDiagnosticReport"
+};
 /** Deduplicates fatal reports while keeping explicit recovery-operation failures actionable. */
 var DesktopFatalRecovery = class {
 	operations;
@@ -21688,6 +22462,11 @@ var DesktopFatalRecovery = class {
 	* Show the first fatal error; later reports cannot replace it or open another dialog.
 	* The crash report is written first, bounded by {@link CRASH_REPORT_WAIT_MS}, so the dialog can name it;
 	* a slow or failed write shows its status. Retrieving a report rechecks the same write.
+	*
+	* A failure caused by a rejected credentials document replaces restart and the plugin recovery with
+	* two actions on that document: reveal it, or move it aside after a confirmation and restart.
+	* Declining the confirmation returns to the dialog with the document untouched. When moving the
+	* document fails, the dialog reports that failure and its default button retries without another confirmation.
 	* @param error - Fatal failure, including nested diagnostic causes.
 	* @param source - Where the failure surfaced, recorded in the report.
 	* @returns Completion of the user's recovery action; duplicate reports resolve immediately.
@@ -21698,28 +22477,33 @@ var DesktopFatalRecovery = class {
 		const messages = this.operations.messages();
 		const report = this.persist(error, source);
 		await this.waitForReport(report);
+		const credentials = credentialsDocumentFailureOf(error);
 		let detail = desktopErrorState(error).message;
-		let message = messages.fatalSummary;
+		let message = credentials === void 0 ? messages.fatalSummary : messages.credentialsInvalidSummary;
+		let operationFailed = false;
 		for (;;) {
-			const addressInUse = /\blisten EADDRINUSE\b/u.test(detail);
-			const buttons = addressInUse ? [messages.exitApplication, messages.restartApplication] : [
-				messages.exitApplication,
-				messages.restartApplication,
-				messages.disableThirdPartyPlugins
-			];
-			const reportButton = this.reportState.kind === "failed" ? void 0 : buttons.length;
-			if (reportButton !== void 0) buttons.push(messages.getDiagnosticReport);
+			const addressInUse = credentials === void 0 && /\blisten EADDRINUSE\b/u.test(detail);
+			let kind = "general";
+			if (addressInUse) kind = "address-in-use";
+			else if (credentials !== void 0) kind = operationFailed ? "credentials-reset-failed" : "credentials";
+			const { actions, defaultId, cancelId } = recoveryChoices(kind, this.reportState.kind !== "failed");
+			let body;
+			if (addressInUse) body = `${messages.startupAddressInUse}${reportLine(messages, this.reportState)}`;
+			else if (credentials === void 0) body = dialogDetail(detail, messages, this.reportState, messages.startupReinstallAdvice);
+			else if (operationFailed) body = dialogDetail(detail, messages, this.reportState, void 0);
+			else body = credentialsDetail(credentials, messages, this.reportState);
 			const { response } = await this.operations.show({
 				type: "error",
 				title: messages.startupFailed,
 				message,
-				detail: addressInUse ? `${messages.startupAddressInUse}${reportLine(messages, this.reportState)}` : dialogDetail(detail, messages, this.reportState),
-				buttons,
-				defaultId: 1,
-				cancelId: 0,
+				detail: body,
+				buttons: actions.map((action) => messages[ACTION_LABELS[action]]),
+				defaultId,
+				cancelId,
 				noLink: true
 			});
-			if (response === reportButton) {
+			const action = actions[response];
+			if (action === "report") {
 				await this.waitForReport(report);
 				if (this.reportState.kind === "ready") try {
 					await this.operations.revealReport(this.reportState.path);
@@ -21730,7 +22514,16 @@ var DesktopFatalRecovery = class {
 				}
 				continue;
 			}
-			if (response === 0) {
+			if (action === "reveal-credentials" && credentials !== void 0) {
+				try {
+					await this.operations.revealCredentialsDocument(credentials.path);
+				} catch (failure) {
+					console.error("dsh desktop: could not reveal the credentials document", failure);
+					message = messages.credentialsRevealFailed;
+				}
+				continue;
+			}
+			if (action === void 0 || action === "exit") {
 				try {
 					await this.operations.stop();
 				} catch (failure) {
@@ -21739,17 +22532,41 @@ var DesktopFatalRecovery = class {
 				this.operations.exit();
 				return;
 			}
+			const reset = (action === "reset-credentials" || action === "retry-credentials-reset") && credentials !== void 0 ? credentials : void 0;
+			if (action === "reset-credentials" && reset !== void 0 && !await this.confirmCredentialsReset(reset, messages)) continue;
 			try {
 				await this.operations.stop();
-				if (response === 2) await this.operations.disablePlugins();
-				this.operations.restart();
+				if (action === "disable-plugins") await this.operations.disablePlugins();
+				const backup = reset === void 0 ? void 0 : await this.operations.resetCredentials(reset.path);
+				this.operations.restart(backup === void 0 ? void 0 : "credentials-reset");
 				return;
 			} catch (failure) {
 				console.error(failure);
 				message = messages.recoveryOperationFailed;
 				detail = desktopErrorState(failure).message;
+				operationFailed = true;
 			}
 		}
+	}
+	/**
+	* Ask before moving the document aside. Cancel is the default button, so Return leaves the document alone.
+	* On macOS Electron binds Escape to the `cancelId` button after binding Return to the default one, which
+	* leaves an alert without a default button when the two are the same; an out-of-range `cancelId` skips
+	* that binding there, and the system places the Cancel button itself. Escape then does nothing in this
+	* confirmation on macOS, while Return and a click on Cancel still cancel.
+	*/
+	async confirmCredentialsReset(failure, messages) {
+		const { response } = await this.operations.show({
+			type: "warning",
+			title: messages.resetCredentialsTitle,
+			message: messages.resetCredentialsQuestion,
+			detail: formatDesktopMessage(messages.resetCredentialsDetail, { name: win32.basename(failure.path) }),
+			buttons: [messages.resetCredentialsConfirm, messages.cancel],
+			defaultId: 1,
+			cancelId: process.platform === "darwin" ? -1 : 1,
+			noLink: true
+		});
+		return response === 0;
 	}
 	async persist(error, source) {
 		try {
@@ -22303,6 +23120,10 @@ function welcomeWindowOptions(platform, locale) {
 		show: false,
 		title: locale.messages.welcomeTitle,
 		backgroundColor: platform === "darwin" || platform === "win32" ? "#00000000" : "#FFFFFF",
+		...platform === "linux" ? {
+			frame: false,
+			autoHideMenuBar: true
+		} : {},
 		...platform === "darwin" ? {
 			titleBarStyle: "hidden",
 			trafficLightPosition: {
@@ -22945,7 +23766,6 @@ function desktopUpdateErrorSummary(state, messages) {
 		install: messages.updateInstallFailed,
 		"install-network": messages.updateInstallNetworkFailed,
 		"stop-failed": messages.updateStopFailed,
-		"tasks-changed": messages.updateTasksChanged,
 		"tasks-unavailable": messages.updateTasksUnavailable,
 		"fullscreen-timeout": messages.updateFullscreenTimeout
 	}[kind];
@@ -23269,7 +24089,7 @@ var DesktopMandatoryUpdatePolicy = class {
 		this.request = request;
 		this.client = client;
 		this.random = random;
-		if (valid(this.client().version) === null || valid(identity.bundledDshVersion) === null || identity.platform !== "darwin" && identity.arch !== "x64") throw new Error("desktop policy: invalid installed client identity");
+		if (valid(this.client().version) === null || valid(identity.bundledDshVersion) === null || identity.platform === "linux" && identity.arch !== "x64") throw new Error("desktop policy: invalid installed client identity");
 	}
 	/** Platform headers for one check; the calling UI's language and UTC offset are read now. */
 	requestHeaders(channel) {
@@ -23526,7 +24346,7 @@ var DesktopMandatoryUpdateWindow = class {
 			if (action === "page" || action === "copy") return this.navigate(action);
 			if (this.confirmation !== void 0 && (action === "install" || action === "later")) {
 				if (version !== this.confirmation.version || confirmationRevision !== this.confirmation.revision) throw new Error("desktop policy: stale installation confirmation");
-				if (action === "later" && !this.confirmation.active) throw new Error("desktop policy: no task deferral is offered");
+				if (action === "later" && !this.confirmation.warning) throw new Error("desktop policy: no task deferral is offered");
 				this.deferred = action === "later";
 				this.finishConfirmation(action === "install");
 				this.sync();
@@ -23566,10 +24386,10 @@ var DesktopMandatoryUpdateWindow = class {
 	}
 	/**
 	* @param version - Updater-owned target, already downloaded and verified.
-	* @param active - Fresh Host task inspection; unknown state must fail before calling.
+	* @param warning - Interruption warning, omitted when the Host is idle.
 	* @returns Explicit approval from this same modal, or false on deferral, policy clearance, or disposal.
 	*/
-	confirm(version, active) {
+	confirm(version, warning) {
 		if (this.disposed || !this.options.policy().blocking) return Promise.resolve(false);
 		this.finishConfirmation(false);
 		this.deferred = false;
@@ -23577,7 +24397,7 @@ var DesktopMandatoryUpdateWindow = class {
 		return new Promise((resolve) => {
 			this.confirmation = {
 				version,
-				active,
+				warning,
 				revision: ++this.confirmationRevision,
 				resolve
 			};
@@ -23841,7 +24661,7 @@ var DesktopMandatoryUpdateWindow = class {
 			deferred: this.deferred,
 			...this.confirmation === void 0 ? {} : { confirmation: {
 				version: this.confirmation.version,
-				active: this.confirmation.active,
+				warning: this.confirmation.warning,
 				revision: this.confirmation.revision
 			} },
 			...this.restart === void 0 ? {} : { restart: this.restart },
@@ -24105,20 +24925,37 @@ var DesktopPolicyTestAuth = class {
 //#region lib/types/settings.js
 /** Startup policy for optional Electron shell preferences, independent of the Host. */
 /**
-* Initialize the shared document explicitly at startup, then resolve the popup preference.
+* Initialize the shared document explicitly at startup, then resolve shell preferences independently.
 * @param userData - Electron userData, independent of DSH_HOME.
-* @returns Validated popup preference, or false with a diagnostic on failure; changes require restart.
+* @param defaultChannel - Package default for installations without a saved channel.
+* @returns Resolved startup preferences. The Linux tray defaults on and the test-auth popup defaults off.
 */
-async function readDesktopSettings(userData) {
+async function readDesktopSettings(userData, defaultChannel = "stable") {
 	const file = new DesktopSettingsFile(userData);
-	const result = await file.initialize();
+	const initialized = await file.initialize(defaultChannel);
+	const writeError = initialized.kind === "error" && initialized.error.problem.kind === "write" ? initialized.error : void 0;
+	const result = writeError ? await file.read() : initialized;
+	if (writeError) try {
+		console.warn(`desktop settings: initialization failed for ${file.path}, will recheck on next startup`, writeError);
+	} catch (_error) {}
 	const preference = result.kind === "ready" ? result.fields.allowTestAuthPopupWindow : void 0;
-	if (preference?.kind === "valid") return { updates: { allowTestAuthPopupWindow: preference.value } };
+	const tray = result.kind === "ready" ? result.fields.linuxTrayEnabled : void 0;
+	if (tray?.kind === "invalid") try {
+		console.warn(`desktop settings: ${file.path}: linuxTrayEnabled must be a boolean`);
+	} catch (_logError) {}
+	const linuxTrayEnabled = tray?.kind === "valid" ? tray.value : true;
+	if (preference?.kind === "valid") return {
+		linuxTrayEnabled,
+		updates: { allowTestAuthPopupWindow: preference.value }
+	};
 	const error = result.kind === "error" ? result.error : preference?.kind === "invalid" ? preference.error : void 0;
 	if (error) try {
 		console.warn(`desktop settings: ${file.path}: using defaults because settings could not be loaded`, error);
 	} catch (_logError) {}
-	return { updates: { allowTestAuthPopupWindow: false } };
+	return {
+		linuxTrayEnabled,
+		updates: { allowTestAuthPopupWindow: false }
+	};
 }
 //#endregion
 //#region lib/types/locale-cache.js
@@ -25110,9 +25947,12 @@ function desktopKeybindings(userData, platform, publish) {
 * @param platform - local device platform.
 * @param updateMenu - rebuild the application menu when a menu shortcut accelerator or availability changes.
 * @param overlayInput - Current shell-owned input blocking state for the product window.
+* @param closeWindow - Window action after the renderer finds no page to close.
 * @returns menu construction, editor key delivery, window attachment, and teardown operations.
 */
-function installDesktopShortcuts(getWindow, userData, platform, updateMenu, overlayInput) {
+function installDesktopShortcuts(getWindow, userData, platform, updateMenu, overlayInput, closeWindow = (window) => {
+	window.close();
+}) {
 	let definitions = [];
 	let recording = false;
 	let revision;
@@ -25180,7 +26020,7 @@ function installDesktopShortcuts(getWindow, userData, platform, updateMenu, over
 	ipcMain.handle(DESKTOP_IPC.shortcutsCloseWindow, (event, expected) => {
 		const window = assertSender(event);
 		if (expected !== revision || revision === void 0 || recording || !window.isFocused() || !window.isEnabled() || overlayInput(window).blocked) return;
-		window.close();
+		closeWindow(window);
 	});
 	function attachInput(window, contents, guestName) {
 		let deadKey = false;
@@ -25487,7 +26327,7 @@ var DesktopUpdateOverlays = class {
 		input.revision++;
 		const resize = () => {
 			const { width, height } = parent.getContentBounds();
-			const top = process.platform === "win32" ? 40 : 0;
+			const top = process.platform === "win32" || process.platform === "linux" && !parent.isFullScreen() ? 40 : 0;
 			view.setBounds({
 				x: 0,
 				y: top,
@@ -25507,6 +26347,10 @@ var DesktopUpdateOverlays = class {
 		};
 		const release = () => {
 			parent.off("resize", resize);
+			if (process.platform === "linux") {
+				parent.off("enter-full-screen", resize);
+				parent.off("leave-full-screen", resize);
+			}
 			parent.off("focus", focus);
 			parent.off("closed", destroy);
 			ownerContents.off("before-input-event", block);
@@ -25521,6 +26365,10 @@ var DesktopUpdateOverlays = class {
 		parent.contentView.addChildView(view);
 		resize();
 		parent.on("resize", resize);
+		if (process.platform === "linux") {
+			parent.on("enter-full-screen", resize);
+			parent.on("leave-full-screen", resize);
+		}
 		parent.on("focus", focus);
 		parent.once("closed", destroy);
 		ownerContents.prependListener("before-input-event", block);
@@ -25594,11 +26442,12 @@ var DesktopQuitConfirmation = class {
 		if (this.disposed) return false;
 		if (prompt === void 0) return true;
 		const { messages } = this.options.locale();
-		const windows = (this.options.platform ?? process.platform) === "win32";
+		const platform = this.options.platform ?? process.platform;
+		const branded = platform === "win32" || platform === "linux";
 		const result = await this.options.show({
-			type: windows ? "none" : "warning",
-			...windows && this.options.icon !== void 0 ? { icon: this.options.icon } : {},
-			title: messages.aboutProduct,
+			type: branded ? "none" : "warning",
+			...branded && this.options.icon !== void 0 ? { icon: this.options.icon } : {},
+			title: platform === "linux" ? "" : messages.aboutProduct,
 			message: messages.quitTitle,
 			detail: messages[prompt],
 			buttons: [messages.quit, messages.cancel],
@@ -25611,8 +26460,51 @@ var DesktopQuitConfirmation = class {
 	}
 };
 //#endregion
+//#region lib/types/linux-tray.js
+/** StatusNotifier queries for the session tray host and this process’s registered indicator. */
+const watcher = "org.kde.StatusNotifierWatcher";
+async function busValue(...args) {
+	const { stdout } = await promisify(execFile)("busctl", [
+		"--user",
+		"--json=short",
+		...args
+	], {
+		env: scrubbedParentEnv(),
+		timeout: 1500
+	});
+	const reply = JSON.parse(stdout);
+	return typeof reply === "object" && reply !== null && "data" in reply ? reply.data : void 0;
+}
+async function trayValue(...args) {
+	try {
+		return await busValue(...args);
+	} catch (_error) {
+		return;
+	}
+}
+/** @returns Whether the session bus has a StatusNotifier watcher with a registered host. */
+async function hasLinuxTrayHost() {
+	return await trayValue("get-property", watcher, "/StatusNotifierWatcher", watcher, "IsStatusNotifierHostRegistered") === true;
+}
+/** Check the current session's tray host and the Electron process's own registered indicator before hiding the workspace.
+* @returns False when the host, item, or bus query is unavailable.
+*/
+async function hasLinuxTrayItem() {
+	const property = (name) => trayValue("get-property", watcher, "/StatusNotifierWatcher", watcher, name);
+	const [host, items] = await Promise.all([property("IsStatusNotifierHostRegistered"), property("RegisteredStatusNotifierItems")]);
+	if (host !== true || !Array.isArray(items)) return false;
+	for (const item of items) {
+		if (typeof item !== "string") continue;
+		const [service] = item.split(/[@/]/u);
+		if (!service) continue;
+		const pid = await trayValue("call", "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "GetConnectionUnixProcessID", "s", service);
+		if (Array.isArray(pid) && pid[0] === process.pid) return true;
+	}
+	return false;
+}
+//#endregion
 //#region lib/types/tray.js
-/** Windows system tray: the always-present way back to a hidden window and the explicit quit entry. */
+/** Desktop system tray: the always-present way back to a hidden window and the explicit quit entry. */
 /** Tray icon present for the whole run, not only while the window is hidden. */
 var DesktopTray = class {
 	options;
@@ -25720,7 +26612,13 @@ var DesktopBackgroundNotice = class {
 //#endregion
 //#region lib/types/main.js
 /** Electron shell: desktop project ownership, custom protocol, windows, and lifecycle. */
-let focusPrimaryWindow = () => {};
+let appImageWork = Promise.resolve();
+let canMoveImage = () => true;
+function appImageDataHome() {
+	const data = process.env.XDG_DATA_HOME;
+	return data && isAbsolute(data) ? data : join(app.getPath("home"), ".local", "share");
+}
+let focusPrimaryWindow = (_secondLaunch) => {};
 let stopForRecovery = async () => {
 	await stopOperationReports();
 };
@@ -25740,6 +26638,9 @@ let backendReady = false;
 /** Error-level console output of the primary window, attached to crash reports. */
 const rendererConsole = new RendererConsoleTail();
 app.setAppLogsPath();
+if (process.platform === "linux" && app.isPackaged) app.on("browser-window-created", (_event, window) => {
+	window.setIcon(join(process.resourcesPath, "icon.png"));
+});
 function currentDesktopLocale() {
 	return resolveDesktopLocale(windowsLanguage ?? app.getLocale());
 }
@@ -25765,14 +26666,23 @@ const recovery = new DesktopFatalRecovery({
 	exit: () => {
 		quitWithoutConfirmation();
 	},
-	restart: () => {
-		app.relaunch();
+	restart: (notice) => {
+		app.relaunch({ args: relaunchArguments(process.argv, notice) });
 		quitWithoutConfirmation();
 	},
 	writeReport: (error, source) => persistCrashReport(error, source),
 	revealReport: async (path) => {
 		await access(path);
 		shell.showItemInFolder(path);
+	},
+	revealCredentialsDocument: async (path) => {
+		await access(path);
+		shell.showItemInFolder(path);
+	},
+	resetCredentials: async (path) => {
+		const backup = await resetCredentialsDocument(path);
+		console.info("Desktop credentials recovery completed:", { credentialsBackup: backup ?? null });
+		return backup;
 	}
 });
 let operationJournal;
@@ -25922,6 +26832,10 @@ function createWindow(preload, show = false, primary = false) {
 		minWidth: 520,
 		minHeight: 600,
 		show,
+		...process.platform === "linux" && primary ? {
+			frame: false,
+			autoHideMenuBar: true
+		} : {},
 		...process.platform === "win32" && primary ? {
 			backgroundColor: chromeFallbackFill(),
 			titleBarStyle: "hidden",
@@ -25956,13 +26870,21 @@ function createWindow(preload, show = false, primary = false) {
 		if (["http:", "https:"].includes(new URL(url).protocol)) shell.openExternal(url);
 		return { action: "deny" };
 	});
-	if (process.platform === "darwin" || process.platform === "win32") {
+	if (process.platform === "darwin" || process.platform === "win32" || primary) {
 		const sendFullscreen = () => {
 			if (!window.isDestroyed()) window.webContents.send(DESKTOP_IPC.windowFullscreen, window.isFullScreen());
 		};
 		window.on("enter-full-screen", sendFullscreen);
 		window.on("leave-full-screen", sendFullscreen);
 		window.webContents.on("did-finish-load", sendFullscreen);
+	}
+	if (process.platform === "linux" && primary) {
+		const sendMaximized = () => {
+			if (!window.isDestroyed()) window.webContents.send(DESKTOP_IPC.linuxMaximized, window.isMaximized());
+		};
+		window.on("maximize", sendMaximized);
+		window.on("unmaximize", sendMaximized);
+		window.webContents.on("did-finish-load", sendMaximized);
 	}
 	if (process.platform === "win32" && primary) {
 		const updateBackground = () => {
@@ -26034,7 +26956,9 @@ function createWindow(preload, show = false, primary = false) {
 	return window;
 }
 async function main() {
-	const desktopSettings = await readDesktopSettings(app.getPath("userData"));
+	const manifest = JSON.parse(await readFile$1(join(app.getAppPath(), "package.json"), "utf8"));
+	const defaultChannel = typeof manifest === "object" && manifest !== null && "dshDesktopUpdateChannel" in manifest && manifest.dshDesktopUpdateChannel === "develop" ? "develop" : "stable";
+	const desktopSettings = await readDesktopSettings(app.getPath("userData"), defaultChannel);
 	pruneCrashReports(app.getPath("logs"));
 	const journalDirectory = process.env.DSH_DESKTOP_UPDATE_JOURNAL_DIR;
 	const updateJournal = journalDirectory === void 0 ? void 0 : new DesktopUpdateJournal(journalDirectory, app.getVersion());
@@ -26083,6 +27007,8 @@ async function main() {
 	let updateStoppedHost = false;
 	let updateStopFailure;
 	let updateState = { phase: "idle" };
+	let appImagePathLocked = false;
+	canMoveImage = () => !quitting && !shellInstallerOwnsQuit && !appImagePathLocked;
 	let channelState;
 	const updatePresentation = (state) => ({
 		...presentDesktopUpdate(state),
@@ -26165,7 +27091,7 @@ async function main() {
 	let stopAccount;
 	let openedAttempt;
 	let returnedAttempt;
-	let pendingWelcomeNotice;
+	let pendingWelcomeNotice = process.argv.includes("--credentials-reset") ? "credentials-reset" : void 0;
 	let previousAccountStatus;
 	const assertProductSender = (event) => {
 		assertDesktopSender(event, ["app"]);
@@ -26395,8 +27321,6 @@ async function main() {
 		});
 		return startup;
 	};
-	const manifest = JSON.parse(await readFile$1(join(app.getAppPath(), "package.json"), "utf8"));
-	const defaultChannel = typeof manifest === "object" && manifest !== null && "dshDesktopUpdateChannel" in manifest && manifest.dshDesktopUpdateChannel === "develop" ? "develop" : "stable";
 	const channelSettings = new DesktopUpdateSettings(app.getPath("userData"), defaultChannel);
 	const initialChannel = await channelSettings.load();
 	let configVersion = initialChannel.kind === "ready" ? initialChannel.configVersion : "0";
@@ -26415,28 +27339,29 @@ async function main() {
 		await startup?.catch(() => void 0);
 		const host = backend.host;
 		if (host === void 0) throw new DesktopUpdatePreparationError("tasks-unavailable", locale.messages.updateTasksUnavailable);
-		const active = await host.updateTasks("inspect");
+		const warning = desktopUpdateWarning(locale.messages, await host.updateTasks("inspect"));
 		const parent = currentDialogWindow();
 		if (parent === void 0 || !await prepareDesktopUpdateWindow(parent, locale.messages.updateFullscreenTimeout)) return false;
 		const ready = desktopUpdateReadyConfirmation(locale.messages, updates.state.version ?? "", process.platform);
 		const confirmation = {
-			type: active ? "warning" : "info",
+			type: warning ? "warning" : "info",
 			title: locale.messages.updateTitle,
-			message: active ? locale.messages.updateActiveTasks : ready.message,
-			detail: active ? locale.messages.updateActiveTasksDetail : ready.detail,
-			buttons: active ? [locale.messages.updateStopTasks, locale.messages.updateLater] : [locale.messages.installAndRestart],
+			message: warning?.message ?? ready.message,
+			detail: warning?.detail ?? ready.detail,
+			buttons: warning ? [warning.primary, locale.messages.updateLater] : [locale.messages.installAndRestart],
 			defaultId: 1,
 			cancelId: 1
 		};
 		if (isMandatory()) {
-			if (!await mandatoryUI?.confirm(updates.state.version ?? "", active)) return false;
+			if (!await mandatoryUI?.confirm(updates.state.version ?? "", warning)) return false;
 		} else if ((await updateDialog.show(parent, confirmation)).response !== 0 || isMandatory()) return false;
 		await track("desktop_upgrade_install_restart_click", {});
 		if (backend.host !== host) throw new DesktopUpdatePreparationError("tasks-unavailable", locale.messages.updateTasksUnavailable);
+		appImagePathLocked = true;
 		try {
+			if (launchIdentity) await appImageWork;
 			const stillActive = await host.updateTasks("lock");
-			if (stillActive && !active) throw new DesktopUpdatePreparationError("tasks-changed", locale.messages.updateTasksChanged);
-			mandatoryUI?.preparingRestart(stillActive);
+			mandatoryUI?.preparingRestart(stillActive !== null);
 			await platformView.closeAndWait();
 			await disposeFileDrag().catch((error) => {
 				console.error(error);
@@ -26458,6 +27383,7 @@ async function main() {
 			});
 			throw error;
 		} finally {
+			appImagePathLocked = false;
 			requireCleanStop = false;
 		}
 		return true;
@@ -26517,7 +27443,9 @@ async function main() {
 	installMicrophonePermissions(session.defaultSession, () => mainWindow?.webContents);
 	const shortcuts = installDesktopShortcuts(() => mainWindow, app.getPath("userData"), process.platform === "darwin" ? "macos" : process.platform === "win32" ? "windows" : "linux", () => {
 		refreshApplicationMenu();
-	}, (window) => updateOverlays.input(window));
+	}, (window) => updateOverlays.input(window), process.platform === "linux" ? (window) => {
+		dismissLinuxWindow(window, () => false);
+	} : void 0);
 	app.on("will-quit", () => {
 		shortcuts.dispose();
 	});
@@ -27058,8 +27986,27 @@ async function main() {
 		},
 		{ type: "separator" }
 	] : [];
+	const quitMenuItem = () => {
+		const { messages } = currentDesktopLocale();
+		switch (process.platform) {
+			case "linux": return {
+				role: "quit",
+				label: messages.quitApplication,
+				accelerator: "Ctrl+Q"
+			};
+			case "darwin": return {
+				role: "quit",
+				label: messages.quitApplication
+			};
+			case "win32": return {
+				role: "quit",
+				label: messages.exitApplication
+			};
+			default: return { role: "quit" };
+		}
+	};
 	const applicationItems = () => [
-		process.platform === "win32" ? {
+		process.platform === "win32" || process.platform === "linux" ? {
 			label: currentDesktopLocale().messages.aboutMenu,
 			click: () => {
 				showAbout().catch((error) => {
@@ -27081,7 +28028,7 @@ async function main() {
 				openUpdatePrompt(true);
 			}
 		},
-		...process.platform === "darwin" || process.platform === "win32" ? [{
+		...process.platform === "darwin" || process.platform === "win32" || process.platform === "linux" && app.isPackaged && process.env.APPIMAGE && process.getuid?.() !== 0 ? [{
 			label: currentDesktopLocale().messages.cliCommandMenu,
 			click: () => {
 				commandManager.show();
@@ -27095,7 +28042,7 @@ async function main() {
 			label: currentDesktopLocale().messages.restartAppHostMenu,
 			click: () => {
 				if (quitting) return;
-				app.relaunch();
+				app.relaunch({ args: relaunchArguments(process.argv) });
 				quitWithoutConfirmation();
 			}
 		}] : [],
@@ -27105,10 +28052,7 @@ async function main() {
 		},
 		{ type: "separator" },
 		...hideCommands,
-		{
-			role: "quit",
-			...darwin ? { label: currentDesktopLocale().messages.quitApplication } : process.platform === "win32" ? { label: currentDesktopLocale().messages.exitApplication } : {}
-		}
+		quitMenuItem()
 	];
 	const devToolsF12Shortcut = {
 		role: "toggleDevTools",
@@ -27120,28 +28064,39 @@ async function main() {
 		visible: false
 	}, devToolsF12Shortcut];
 	const refreshApplicationMenu = () => {
-		Menu.setApplicationMenu(Menu.buildFromTemplate(process.platform === "win32" ? windowsDevToolsShortcuts : [{
-			label: darwin ? app.name : currentDesktopLocale().messages.application,
-			submenu: [...applicationItems(), devToolsF12Shortcut]
-		}, ...platformMenus()]));
+		const items = () => {
+			if (process.platform === "win32") return windowsDevToolsShortcuts;
+			if (process.platform === "linux") return [...windowsDevToolsShortcuts, {
+				...quitMenuItem(),
+				visible: false
+			}];
+			return [{
+				label: darwin ? app.name : currentDesktopLocale().messages.application,
+				submenu: [...applicationItems(), devToolsF12Shortcut]
+			}, ...platformMenus()];
+		};
+		Menu.setApplicationMenu(Menu.buildFromTemplate(items()));
 		tray?.relabel();
 	};
 	refreshApplicationMenu();
 	const trayIconPath = development ? join(app.getAppPath(), "resources", "tray-windows.ico") : join(process.resourcesPath, "tray.ico");
-	if (process.platform === "win32") try {
-		tray = new DesktopTray({
-			iconPath: trayIconPath,
-			locale: currentDesktopLocale,
-			open: () => {
-				focusPrimaryWindow();
-			},
-			quit: () => {
-				app.quit();
-			}
-		});
-	} catch (error) {
-		console.warn("desktop tray: unavailable", error);
-	}
+	const createDesktopTray = () => {
+		try {
+			tray = new DesktopTray({
+				iconPath: process.platform === "linux" ? applicationIconPath : trayIconPath,
+				locale: currentDesktopLocale,
+				open: () => {
+					focusPrimaryWindow();
+				},
+				quit: () => {
+					app.quit();
+				}
+			});
+		} catch (error) {
+			console.warn("desktop tray: unavailable", error);
+		}
+	};
+	if (process.platform === "win32" || process.platform === "linux" && desktopSettings.linuxTrayEnabled && await hasLinuxTrayHost()) createDesktopTray();
 	const backgroundNotice = process.platform === "win32" ? new DesktopBackgroundNotice({
 		markerPath: join(app.getPath("userData"), "background-close-confirmed"),
 		locale: () => locale,
@@ -27153,56 +28108,85 @@ async function main() {
 	const quitConfirmation = new DesktopQuitConfirmation({
 		locale: () => locale,
 		inspect: () => backend.host?.inspectQuit(),
-		show: (options) => dialog.showMessageBox(options),
+		show: (options) => {
+			const owner = process.platform === "linux" ? currentDialogWindow() : void 0;
+			if (owner && !owner.isDestroyed() && owner.isVisible() && !owner.isMinimized()) return dialog.showMessageBox(owner, options);
+			return dialog.showMessageBox(options);
+		},
 		focus: () => {
 			if (process.platform === "darwin") app.focus({ steal: true });
 		},
-		...process.platform === "win32" ? { icon: nativeImage.createFromPath(trayIconPath) } : {}
+		...process.platform === "win32" ? { icon: nativeImage.createFromPath(trayIconPath) } : {},
+		...process.platform === "linux" ? { icon: nativeImage.createFromPath(applicationIconPath).resize({
+			width: 48,
+			height: 48
+		}) } : {}
 	});
-	if (process.platform === "win32") {
-		ipcMain.handle(DESKTOP_IPC.windowsMenu, (event, name, x, y) => {
-			assertDesktopSender(event, ["app"]);
-			if (mainWindow === void 0 || event.sender !== mainWindow.webContents || event.senderFrame !== mainWindow.webContents.mainFrame) throw new Error("desktop menu: rejected sender");
-			if (name !== "application" && name !== "edit" || typeof x !== "number" || typeof y !== "number" || !Number.isFinite(x) || !Number.isFinite(y) || x < 0 || y < 0 || x > 1e5 || y > 1e5) throw new Error("desktop menu: invalid popup request");
-			const window = mainWindow;
-			const editItem = (label, keyCode, modifiers, accelerator) => ({
-				label,
-				...accelerator === void 0 ? {} : { accelerator },
+	if (process.platform === "win32" || process.platform === "linux") ipcMain.handle(DESKTOP_IPC.windowsMenu, (event, name, x, y) => {
+		assertDesktopSender(event, ["app"]);
+		if (mainWindow === void 0 || event.sender !== mainWindow.webContents || event.senderFrame !== mainWindow.webContents.mainFrame) throw new Error("desktop menu: rejected sender");
+		if (name !== "application" && name !== "edit" && !(name === "terminal" && process.platform === "linux") || typeof x !== "number" || typeof y !== "number" || !Number.isFinite(x) || !Number.isFinite(y) || x < 0 || y < 0 || x > 1e5 || y > 1e5) throw new Error("desktop menu: invalid popup request");
+		const window = mainWindow;
+		const editItem = (label, keyCode, modifiers, accelerator) => ({
+			label,
+			...accelerator === void 0 ? {} : { accelerator },
+			click: () => {
+				shortcuts.sendEditingKey(keyCode, modifiers);
+			}
+		});
+		const { messages } = currentDesktopLocale();
+		let items;
+		if (name === "application") items = applicationItems();
+		else if (name === "terminal") items = [
+			{
+				role: "copy",
+				label: messages.copy
+			},
+			{
+				role: "paste",
+				label: messages.paste
+			},
+			{
+				label: messages.selectAll,
 				click: () => {
-					shortcuts.sendEditingKey(keyCode, modifiers);
+					window.webContents.send(DESKTOP_IPC.terminalSelectAll);
 				}
-			});
-			const items = name === "application" ? applicationItems() : [
-				editItem(currentDesktopLocale().messages.undo, "Z", ["control"], "Ctrl+Z"),
-				editItem(currentDesktopLocale().messages.redo, "Y", ["control"], "Ctrl+Y"),
-				{ type: "separator" },
-				editItem(currentDesktopLocale().messages.cut, "X", ["control"], "Ctrl+X"),
-				editItem(currentDesktopLocale().messages.copy, "C", ["control"], "Ctrl+C"),
-				editItem(currentDesktopLocale().messages.paste, "V", ["control"], "Ctrl+V"),
-				editItem(currentDesktopLocale().messages.delete, "Delete", []),
-				{ type: "separator" },
-				editItem(currentDesktopLocale().messages.selectAll, "A", ["control"], "Ctrl+A")
-			];
-			const zoom = mainWindow.webContents.getZoomFactor();
-			return new Promise((resolve) => {
-				Menu.buildFromTemplate(items).popup({
-					window,
-					x: Math.round(x * zoom),
-					y: Math.round(y * zoom),
-					callback: resolve
-				});
-			});
-		});
-		ipcMain.on(DESKTOP_IPC.windowsAppearance, (event, _language, color, symbolColor) => {
-			if (mainWindow === void 0 || event.sender !== mainWindow.webContents || event.senderFrame !== mainWindow.webContents.mainFrame) return;
-			if (!event.senderFrame.url.startsWith(`dsh-app://app/`)) return;
-			const validColor = (value) => typeof value === "string" && /^(?:#[\da-f]{3,8}|rgba?\([\d.,%\s]+\))$/iu.test(value);
-			if (validColor(color) && validColor(symbolColor)) mainWindow.setTitleBarOverlay({
-				color,
-				symbolColor
+			}
+		];
+		else items = [
+			editItem(messages.undo, "Z", ["control"], "Ctrl+Z"),
+			editItem(messages.redo, "Y", ["control"], "Ctrl+Y"),
+			{ type: "separator" },
+			editItem(messages.cut, "X", ["control"], "Ctrl+X"),
+			process.platform === "linux" ? {
+				role: "copy",
+				label: messages.copy,
+				accelerator: "Ctrl+C"
+			} : editItem(messages.copy, "C", ["control"], "Ctrl+C"),
+			editItem(messages.paste, "V", ["control"], "Ctrl+V"),
+			editItem(messages.delete, "Delete", []),
+			{ type: "separator" },
+			editItem(messages.selectAll, "A", ["control"], "Ctrl+A")
+		];
+		const zoom = mainWindow.webContents.getZoomFactor();
+		return new Promise((resolve) => {
+			Menu.buildFromTemplate(items).popup({
+				window,
+				x: Math.round(x * zoom),
+				y: Math.round(y * zoom),
+				callback: resolve
 			});
 		});
-	}
+	});
+	if (process.platform === "win32") ipcMain.on(DESKTOP_IPC.windowsAppearance, (event, color, symbolColor) => {
+		if (mainWindow === void 0 || event.sender !== mainWindow.webContents || event.senderFrame !== mainWindow.webContents.mainFrame) return;
+		if (!event.senderFrame.url.startsWith(`dsh-app://app/`)) return;
+		const validColor = (value) => typeof value === "string" && /^(?:#[\da-f]{3,8}|rgba?\([\d.,%\s]+\))$/iu.test(value);
+		if (validColor(color) && validColor(symbolColor)) mainWindow.setTitleBarOverlay({
+			color,
+			symbolColor
+		});
+	});
 	const hideMainWindow = (window) => {
 		if (process.platform === "darwin" && window.isFullScreen()) {
 			window.once("leave-full-screen", () => {
@@ -27211,13 +28195,74 @@ async function main() {
 			window.setFullScreen(false);
 		} else window.hide();
 	};
+	const pendingLinuxCloses = /* @__PURE__ */ new WeakMap();
+	const linuxCloseAllowed = (businessClose) => quitting || shellInstallerOwnsQuit || sessionEnding || recovery.active || businessClose();
+	const dismissLinuxWindow = (window, businessClose) => {
+		if (linuxCloseAllowed(businessClose) || window.isDestroyed()) return;
+		if (updateDialog.isOpen) {
+			updateDialog.focus();
+			return;
+		}
+		if (!desktopSettings.linuxTrayEnabled) {
+			window.minimize();
+			return;
+		}
+		if (pendingLinuxCloses.has(window)) return;
+		const request = Symbol();
+		pendingLinuxCloses.set(window, request);
+		(async () => {
+			if (tray === void 0 && await hasLinuxTrayHost()) {
+				if (pendingLinuxCloses.get(window) !== request) return;
+				if (!linuxCloseAllowed(businessClose) && !window.isDestroyed()) createDesktopTray();
+			}
+			const registered = tray !== void 0 && await hasLinuxTrayItem();
+			if (pendingLinuxCloses.get(window) !== request) return;
+			pendingLinuxCloses.delete(window);
+			if (linuxCloseAllowed(businessClose) || window.isDestroyed()) return;
+			if (updateDialog.isOpen) {
+				updateDialog.focus();
+				return;
+			}
+			if (registered) window.hide();
+			else window.minimize();
+		})();
+	};
+	const bindLinuxClose = (window, businessClose) => {
+		window.on("close", (event) => {
+			if (linuxCloseAllowed(businessClose)) return;
+			event.preventDefault();
+			if (updateDialog.isOpen) {
+				updateDialog.focus();
+				return;
+			}
+			app.quit();
+		});
+		const caption = (event, action) => {
+			if (linuxCloseAllowed(businessClose) || window.isDestroyed() || event.sender !== window.webContents || event.senderFrame !== window.webContents.mainFrame) return;
+			if (action === "maximize" && window === mainWindow) {
+				if (window.isMaximized()) window.unmaximize();
+				else window.maximize();
+				return;
+			}
+			if (action === "minimize") {
+				window.minimize();
+				return;
+			}
+			if (action === "dismiss") dismissLinuxWindow(window, businessClose);
+		};
+		ipcMain.on(DESKTOP_IPC.linuxCaption, caption);
+		window.once("closed", () => {
+			ipcMain.removeListener(DESKTOP_IPC.linuxCaption, caption);
+		});
+	};
 	const createMainWindow = () => {
 		const window = createWindow(appPreload, false, true);
 		mainWindow = window;
 		browserGuests.bind(window, (guest, name) => shortcuts.attachGuest(window, guest, name));
 		shortcuts.attach(window);
 		window.on("focus", automaticCheck);
-		window.on("close", (event) => {
+		if (process.platform === "linux") bindLinuxClose(window, () => false);
+		else window.on("close", (event) => {
 			if (quitting || shellInstallerOwnsQuit || sessionEnding) return;
 			event.preventDefault();
 			if (updateDialog.isOpen) {
@@ -27336,6 +28381,7 @@ async function main() {
 				skip: enterWorkspace
 			});
 			const window = welcomeWindow;
+			if (process.platform === "linux") bindLinuxClose(window, () => enteredWorkspace);
 			window.once("closed", () => {
 				welcomeBackend?.account.state().then((state) => {
 					if (state.attempt !== null && !enteredWorkspace) return welcomeBackend?.account.cancel(state.attempt.id);
@@ -27343,7 +28389,7 @@ async function main() {
 			});
 			window.once("closed", () => {
 				if (welcomeWindow === window) welcomeWindow = void 0;
-				if (enteredWorkspace || recovery.active) return;
+				if (enteredWorkspace || recovery.active || process.platform === "linux" && (quitting || shellInstallerOwnsQuit || sessionEnding)) return;
 				if (process.platform === "darwin") mainWindow?.destroy();
 				else app.quit();
 			});
@@ -27371,9 +28417,18 @@ async function main() {
 			await showWelcome();
 		} else await enterWorkspace();
 	};
-	focusPrimaryWindow = () => {
+	if (process.platform === "linux" && app.isPackaged && process.env.APPIMAGE) {
+		appImageWork = appImageWork.then(async () => {
+			if (process.env.APPIMAGE) await installLinuxAppImageEntry(appImageDataHome(), process.env.APPIMAGE, process.resourcesPath);
+		}).catch((error) => {
+			console.warn("Could not register the Linux AppImage desktop entry. Check desktop-file-utils (update-desktop-database) and XDG data directory permissions.", error);
+		});
+		await appImageWork;
+	} else if (app.isPackaged || process.env.DSH_DESKTOP_DEV_APP === "1") app.setAsDefaultProtocolClient("dsh");
+	focusPrimaryWindow = (secondLaunch = false) => {
 		if (quitting) return;
 		if (isMandatory()) {
+			if (mainWindow) pendingLinuxCloses.delete(mainWindow);
 			mandatoryUI?.focus();
 			return;
 		}
@@ -27391,11 +28446,12 @@ async function main() {
 			return;
 		}
 		if (window === mainWindow && !enteredWorkspace) return;
+		pendingLinuxCloses.delete(window);
 		if (window.isMinimized()) window.restore();
+		else if (secondLaunch && process.platform === "linux" && app.commandLine.getSwitchValue("ozone-platform") === "wayland" && window.isVisible() && !window.isFocused()) window.hide();
 		window.show();
 		window.focus();
 	};
-	if (app.isPackaged || process.env.DSH_DESKTOP_DEV_APP === "1") app.setAsDefaultProtocolClient("dsh");
 	app.on("open-url", (event, url) => {
 		event.preventDefault();
 		if (url === "dsh://open" || url === "dsh://open/") focusPrimaryWindow();
@@ -27465,6 +28521,7 @@ async function main() {
 				finishQuit();
 				return;
 			}
+			if (process.platform === "linux" && welcomeWindow !== void 0 && !welcomeWindow.isDestroyed()) return;
 			if (!enteredWorkspace && !recovery.active) showWelcome().catch((error) => {
 				reportFatal(error, "main");
 			});
@@ -27535,9 +28592,24 @@ async function main() {
 	if (window !== void 0 && development && process.env.DSH_DESKTOP_OPEN_DEVTOOLS !== "0") window.webContents.openDevTools({ mode: "detach" });
 	publishUpdate(updateState);
 }
-if (claimDesktopSingleInstance(app, () => {
-	focusPrimaryWindow();
-})) app.whenReady().then(main).catch(async (error) => {
+const launchIdentity = process.platform === "linux" && app.isPackaged && process.env.APPIMAGE ? {
+	appImagePath: process.env.APPIMAGE,
+	appVersion: app.getVersion()
+} : void 0;
+if (claimDesktopSingleInstance(app, (data) => {
+	if (!launchIdentity || !data || !canMoveImage()) {
+		focusPrimaryWindow(true);
+		return;
+	}
+	appImageWork = appImageWork.then(async () => {
+		await adoptMovedAppImage(appImageDataHome(), launchIdentity.appVersion, data, process.env);
+	}).catch((error) => {
+		console.warn("Could not update the moved AppImage path.", error);
+	});
+	appImageWork.then(() => {
+		focusPrimaryWindow(true);
+	});
+}, launchIdentity)) app.whenReady().then(main).catch(async (error) => {
 	const message = error instanceof Error ? error.message : String(error);
 	console.error(error);
 	const diagnosticFile = process.env.DSH_DESKTOP_DIAGNOSTIC_FILE;

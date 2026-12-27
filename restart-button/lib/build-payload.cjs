@@ -49,7 +49,7 @@ const MAIN_INSERT = lines(
   "\t\t{ label: currentDesktopLocale().messages.reloadPageMenu, role: \"reload\" },",
   "\t\t{ label: currentDesktopLocale().messages.restartAppHostMenu, click: () => {",
   "\t\t\tif (quitting) return;",
-  "\t\t\tapp.relaunch();",
+  "\t\t\tapp.relaunch({ args: relaunchArguments(process.argv) });",
   "\t\t\tquitWithoutConfirmation();",
   "\t\t} },",
   "\t\t{ label: currentDesktopLocale().messages.restartRecoveryMenu, click: async () => {",
@@ -104,7 +104,25 @@ const MAIN_DEV_BLOCK_NEW = lines(
   ""
 );
 
-const MAIN_DEV_BLOCK = [MAIN_DEV_BLOCK_NEW, MAIN_DEV_BLOCK_OLD];
+// 0.4.0-rc.1: relaunch keeps the process arguments (relaunchArguments strips the
+// ones that must not survive a restart), and the block now sits after the
+// "check for updates" / CLI-command entries.
+const MAIN_DEV_BLOCK_040 = lines(
+  "\t\t...development ? [{",
+  "\t\t\tlabel: currentDesktopLocale().messages.reloadPageMenu,",
+  "\t\t\trole: \"reload\"",
+  "\t\t}, {",
+  "\t\t\tlabel: currentDesktopLocale().messages.restartAppHostMenu,",
+  "\t\t\tclick: () => {",
+  "\t\t\t\tif (quitting) return;",
+  "\t\t\t\tapp.relaunch({ args: relaunchArguments(process.argv) });",
+  "\t\t\t\tquitWithoutConfirmation();",
+  "\t\t\t}",
+  "\t\t}] : [],",
+  ""
+);
+
+const MAIN_DEV_BLOCK = [MAIN_DEV_BLOCK_040, MAIN_DEV_BLOCK_NEW, MAIN_DEV_BLOCK_OLD];
 
 // The restart menu button label reuses the existing 「重启」 string so no new
 // translation has to be added to the preload bundle.
@@ -124,14 +142,35 @@ const edits = [
   {
     file: "main.js",
     name: "windowsMenu 允许 name===\"restart\"",
-    from: "if (name !== \"application\" && name !== \"edit\" || typeof x !== \"number\"",
-    to: "if (name !== \"application\" && name !== \"edit\" && name !== \"restart\" || typeof x !== \"number\""
+    // 0.4.0-rc.1 added the Linux terminal menu to the whitelist; the earlier
+    // spelling is kept as a second candidate.
+    from: [
+      "if (name !== \"application\" && name !== \"edit\" && !(name === \"terminal\" && process.platform === \"linux\") || typeof x !== \"number\"",
+      "if (name !== \"application\" && name !== \"edit\" || typeof x !== \"number\""
+    ],
+    to: (from) => from.replace("name !== \"edit\"", "name !== \"edit\" && name !== \"restart\"")
   },
   {
     file: "main.js",
     name: "菜单项分支加入 restart",
-    from: "const items = name === \"application\" ? applicationItems() : [",
-    to: "const items = name === \"application\" ? applicationItems() : name === \"restart\" ? restartItems() : ["
+    // 0.4.0-rc.1 rewrote the popup switch from a ternary into if/else-if with a
+    // Linux "terminal" branch; both spellings are handled.
+    from: [
+      lines(
+        "\t\tif (name === \"application\") items = applicationItems();",
+        "\t\telse if (name === \"terminal\") items = [",
+        ""
+      ),
+      "const items = name === \"application\" ? applicationItems() : ["
+    ],
+    to: (from) => from.startsWith("\t\tif (name === \"application\")")
+      ? lines(
+          "\t\tif (name === \"application\") items = applicationItems();",
+          "\t\telse if (name === \"restart\") items = restartItems();",
+          "\t\telse if (name === \"terminal\") items = [",
+          ""
+        )
+      : "const items = name === \"application\" ? applicationItems() : name === \"restart\" ? restartItems() : ["
   },
   {
     file: "main.js",
@@ -144,6 +183,45 @@ const edits = [
     name: "中文文案 restartRecoveryMenu",
     from: "\trestartAppHostMenu: \"重启应用与 Host\",\n",
     to: "\trestartAppHostMenu: \"重启应用与 Host\",\n\trestartRecoveryMenu: \"重启到恢复模式\",\n"
+  },
+  // 0.4.0-rc.1 ships eight desktop locales instead of two. Every one of them
+  // needs the new key, or switching the UI language would show an empty menu
+  // item for "Restart into Recovery Mode".
+  {
+    file: "main.js",
+    name: "日文文案 restartRecoveryMenu",
+    from: "\trestartAppHostMenu: \"アプリとホストを再起動\",\n",
+    to: "\trestartAppHostMenu: \"アプリとホストを再起動\",\n\trestartRecoveryMenu: \"リカバリモードで再起動\",\n"
+  },
+  {
+    file: "main.js",
+    name: "西班牙文文案 restartRecoveryMenu",
+    from: "\trestartAppHostMenu: \"Reiniciar la aplicación y el host\",\n",
+    to: "\trestartAppHostMenu: \"Reiniciar la aplicación y el host\",\n\trestartRecoveryMenu: \"Reiniciar en modo de recuperación\",\n"
+  },
+  {
+    file: "main.js",
+    name: "法文文案 restartRecoveryMenu",
+    from: "\trestartAppHostMenu: \"Redémarrez l'application et l'hôte\",\n",
+    to: "\trestartAppHostMenu: \"Redémarrez l'application et l'hôte\",\n\trestartRecoveryMenu: \"Redémarrer en mode récupération\",\n"
+  },
+  {
+    file: "main.js",
+    name: "德文文案 restartRecoveryMenu",
+    from: "\trestartAppHostMenu: \"Anwendung und Host neu starten\",\n",
+    to: "\trestartAppHostMenu: \"Anwendung und Host neu starten\",\n\trestartRecoveryMenu: \"Im Wiederherstellungsmodus neu starten\",\n"
+  },
+  {
+    file: "main.js",
+    name: "俄文文案 restartRecoveryMenu",
+    from: "\trestartAppHostMenu: \"Перезапустить приложение и хост\",\n",
+    to: "\trestartAppHostMenu: \"Перезапустить приложение и хост\",\n\trestartRecoveryMenu: \"Перезапустить в режиме восстановления\",\n"
+  },
+  {
+    file: "main.js",
+    name: "葡萄牙文文案 restartRecoveryMenu",
+    from: "\trestartAppHostMenu: \"Reinicie o aplicativo e o host\",\n",
+    to: "\trestartAppHostMenu: \"Reinicie o aplicativo e o host\",\n\trestartRecoveryMenu: \"Reiniciar no modo de recuperação\",\n"
   },
   {
     file: "main.js",
@@ -214,6 +292,28 @@ const edits = [
     )
   },
   {
+    // 0.4.0-rc.1 added six more locale lines for the new menu key; this long
+    // doc block on a lock helper is pure documentation and pays for them.
+    file: "main.js",
+    name: "精简 takeOverExitedLock 文档注释（等长代价）",
+    from: lines(
+      "* Remove the lock when its recorded holder exited. Contenders that read the",
+      "* same record serialize on a claim file named after it. Under the claim, the",
+      "* claimant re-reads the lock and probes its PID again, and removes it only",
+      "* when it still holds that record and that PID is still gone: the record's",
+      "* holder can no longer release it, and no other contender can remove it",
+      "* without the claim, so a removal never deletes a lock another contender",
+      "* acquired after the dead holder's, including one whose holder reused the PID.",
+      "* @returns Whether this call removed the dead holder's lock.",
+      ""
+    ),
+    to: lines(
+      "* Remove the lock when its recorded holder exited (claim-file serialized);",
+      "* returns whether this call removed it.",
+      ""
+    )
+  },
+  {
     file: "preload-app.cjs",
     name: "重启按钮 createButton(\"restart\", 2)",
     from: "\tconst buttons = [createButton(\"application\", 0), createButton(\"edit\", 1)];",
@@ -225,14 +325,25 @@ const edits = [
   {
     file: "preload-app.cjs",
     name: "精简 syncWindowFullscreen 文档注释（等长代价）",
-    from: lines(
-      "/**",
-      "* Mirrors the window's macOS and Windows fullscreen state onto `<html data-fullscreen>` so",
-      "* CSS drops the clearance for hidden native window controls. The main",
-      "* process sends the state on every transition and after each load.",
-      "*/",
-      ""
-    ),
+    from: [
+      // 0.4.0-rc.1: the doc now also covers Linux (caption / window controls).
+      lines(
+        "/**",
+        "* Mirrors fullscreen state on macOS, Windows and Linux onto `<html data-fullscreen>` so",
+        "* CSS can hide the Linux caption and drop the space reserved for hidden window controls. The main",
+        "* process sends the state on every transition and after each load.",
+        "*/",
+        ""
+      ),
+      lines(
+        "/**",
+        "* Mirrors the window's macOS and Windows fullscreen state onto `<html data-fullscreen>` so",
+        "* CSS drops the clearance for hidden native window controls. The main",
+        "* process sends the state on every transition and after each load.",
+        "*/",
+        ""
+      )
+    ],
     to: lines(
       "/** Mirrors the window's macOS/Windows fullscreen state onto `<html data-fullscreen>`. */",
       ""
@@ -253,13 +364,24 @@ const edits = [
   {
     file: "preload-app.cjs",
     name: "精简 installWindowsMenu 文档注释（等长代价）",
-    from: lines(
-      "/**",
-      "* Mount the Windows caption menubar without moving focus out of the active editor.",
-      "* @returns Language refresh and document teardown operations.",
-      "*/",
-      ""
-    ),
+    from: [
+      // 0.4.0-rc.1 renamed installWindowsMenu to installCaptionMenu and widened
+      // its doc to "workspace caption menubar".
+      lines(
+        "/**",
+        "* Mount the workspace caption menubar without moving focus out of the active editor.",
+        "* @returns Language refresh and document teardown operations.",
+        "*/",
+        ""
+      ),
+      lines(
+        "/**",
+        "* Mount the Windows caption menubar without moving focus out of the active editor.",
+        "* @returns Language refresh and document teardown operations.",
+        "*/",
+        ""
+      )
+    ],
     to: lines(
       "/** Mount the Windows caption menubar without moving focus out of the active editor. */",
       ""
@@ -284,7 +406,9 @@ const pickCandidate = (text, edit) => {
 
 const apply = (text, edit) => {
   const from = pickCandidate(text, edit);
-  const replacement = typeof edit.to === "function" ? edit.to() : edit.to;
+  // A `to` function receives the matched `from`, so one edit can rewrite several
+  // upstream spellings into their respective patched forms.
+  const replacement = typeof edit.to === "function" ? edit.to(from) : edit.to;
   return text.replace(from, replacement);
 };
 
