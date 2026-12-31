@@ -526,7 +526,7 @@ dsh-recovery/
                           以及 --ui-check 的截图（.runtime\ui-check\*.png，docs/ 里的图即由此导出）
                           与临时副本（.runtime\tmp\，cookie 分析用，用完即删）
   docs/                   README 用的界面截图
-  test/                  node --test 的回归测试（awesome.test.js / ui-shots.test.js）
+  test/                  node --test 的回归测试（awesome / compatibility / ui-shots / stdio 共 28 项）
   diagnostics/            导出的诊断包（按需创建）
   backups/                环境备份的 .zip（按需创建，已在 .gitignore 中）
   cookie-backups/         清理残留 cookie 前留的原文件副本（按需创建，含登录凭据，已忽略）
@@ -552,6 +552,22 @@ dsh-recovery/
 - 自动扫描只找常见根目录下的一层子目录；装在别处需要用**诊断 → 安装位置**手动指定（见上）。
 
 ## 版本记录
+
+### 2026-12-31 · v2.1.1 · 修复诊断输出管道被关闭时 `--verify` 抛出 EPIPE 弹窗崩溃
+
+- 现象：`--verify`（或 `--self-check` / `--ui-check`）把 JSON 报告写到 stdout 时，如果读端已经关闭
+  （终端窗口被关、PowerShell 启动 GUI 可执行文件后提前返回、父进程退出），Node 在流上发出 `EPIPE`；
+  没有 `error` 监听就变成 `uncaughtException`，Electron 弹出一个模态的
+  「A JavaScript error occurred in the main process」对话框（报错位置 `app/main.js` 的 `process.stdout.write`），
+  headless 运行也随之卡住。
+- 修复：新增 `app/backend/stdio.js` 的 `guard(stream)`——给 stdout/stderr 挂 `error` 监听并记住流已损坏，
+  之后的诊断写入直接丢弃；`app/main.js` 的 12 处 `process.stdout/stderr.write` 全部改为 `writeStdout/writeStderr`。
+  headless 与 `--ui-check` 模式另外注册 `uncaughtException` / `unhandledRejection`：把栈写到 stderr 后
+  `app.exit(1)`，不再弹模态框。
+- 回归：新增 `test/stdio.test.js` 5 条（正常透传、异步 EPIPE 被吞并丢弃后续写入、全部 EPIPE 码、同步抛错、
+  无 `on` 方法的流）；`node --test` **28/28**。实测：`--self-check` 在 stdout 读端被销毁后仍以 0 退出且无弹窗
+  （对照组：无 guard 的脚本同样场景以 1 退出、stderr 含 EPIPE）。
+- 版本号 `2.1.0` → **`2.1.1`**（`app/package.json`、`restart-button/lib/patch.cjs` 的 `TOOL_VERSION`、`state.json` 的 `toolVersion`）。
 
 ### 2026-12-31 · v2.1.0 · 环境备份补齐插件设置、账号、链接技能与本地插件源码；恢复器运行时更新到 Electron 44.11.5
 

@@ -1,23 +1,23 @@
 {
-  "toolVersion": "2.1.0",
+  "toolVersion": "2.1.1",
   "installedAt": "2026-12-31T06:07:43.080Z",
   "archive": "D:\\Dev Tools\\DeepSeek Harness\\resources\\app.asar",
   "entries": [
     {
       "entryPath": "lib/main.js",
-      "action": "write",
+      "action": "skip",
       "hash": "3e3419d9c0613755d5405fd9a506c193a397e50dc373744266ed0cea2ae3bb2b",
-      "previousHash": "beacb2c0c036802ffb4f16fdd10e899bde4e55c48cffdfb82a92c7a3eb693c23",
-      "hashHits": 2,
-      "size": 1108952
+      "size": 1108952,
+      "note": "已经是载荷内容",
+      "backup": "kept"
     },
     {
       "entryPath": "lib/preload-app.cjs",
-      "action": "write",
+      "action": "skip",
       "hash": "9b0a28ce90b84ad4c1438550335bd3a3cb62d73c247b3bac875478a0c3b2f917",
-      "previousHash": "e5e5ac2916ff556ad53de4eb0000d82b58a3af85f0368c6b2585187d56f05ff0",
-      "hashHits": 2,
-      "size": 171673
+      "size": 171673,
+      "note": "已经是载荷内容",
+      "backup": "kept"
     }
   ],
   "backupDir": "D:\\Workspace\\workshop\\dsh-recovery\\restart-button\\backup",

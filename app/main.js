@@ -16,6 +16,17 @@ const uiShots = require("./backend/ui-shots");
 const { PROJECT_ROOT } = require("./backend/paths");
 const paths = require("./backend/paths");
 const { runVerify } = require("./backend/verify");
+const { guard } = require("./backend/stdio");
+
+// Diagnostic streams are best-effort: if the reader closes the pipe first
+// (terminal closed, launcher returned before this GUI executable finished),
+// Node raises EPIPE. Without these guards that becomes an uncaughtException
+// and Electron pops a modal "A JavaScript error occurred in the main process"
+// dialog at `--verify`'s report write. See backend/stdio.js.
+const stdoutGuard = guard(process.stdout);
+const stderrGuard = guard(process.stderr);
+const writeStdout = stdoutGuard.write;
+const writeStderr = stderrGuard.write;
 
 // Keep the console's Chromium profile inside the tool instead of polluting
 // AppData, so removing the folder removes every trace of it.
@@ -113,6 +124,19 @@ const uiCheck = process.argv.includes("--ui-check");
 // Both headless modes run without a window and must work while a console window is open.
 const headless = selfCheck || verify;
 
+// Headless checks must never be blocked by a modal crash dialog: an uncaught
+// error goes to stderr (best-effort) and ends the run with a non-zero code.
+if (headless || uiCheck) {
+  process.on("uncaughtException", (error) => {
+    writeStderr(`fatal: ${error instanceof Error ? error.stack ?? error.message : String(error)}\n`);
+    app.exit(1);
+  });
+  process.on("unhandledRejection", (reason) => {
+    writeStderr(`fatal: unhandled rejection: ${reason instanceof Error ? reason.stack ?? reason.message : String(reason)}\n`);
+    app.exit(1);
+  });
+}
+
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 /** Waits for the console window to exist and finish loading, or throws. */
@@ -157,7 +181,7 @@ async function runUiCheck({ shot }) {
     consoleMessages.push({ level, message, line, sourceId });
     // Renderer errors must reach the terminal: an opaque "Script failed to
     // execute" without the message cannot be acted on.
-    if (String(level) === "3" || String(level) === "error") process.stderr.write(`renderer: ${message} (${sourceId}:${line})\n`);
+    if (String(level) === "3" || String(level) === "error") writeStderr(`renderer: ${message} (${sourceId}:${line})\n`);
   });
   // app.js waits for `api.status()` before its first render; give it a moment.
   await sleep(900);
@@ -974,8 +998,8 @@ const ready = (async () => {
   await controller.refresh({ sizes: false });
   if (selfCheck) {
     const digest = selfCheckDigest(controller.state);
-    process.stdout.write(`${JSON.stringify(digest, undefined, 2)}\n`);
-    process.stdout.write(digest.issues.length === 0 ? "self-check: ok\n" : `self-check: ${digest.issues.length} problem(s)\n`);
+    writeStdout(`${JSON.stringify(digest, undefined, 2)}\n`);
+    writeStdout(digest.issues.length === 0 ? "self-check: ok\n" : `self-check: ${digest.issues.length} problem(s)\n`);
     app.exit(digest.issues.length === 0 ? 0 : 1);
     return;
   }
@@ -985,12 +1009,12 @@ const ready = (async () => {
       outcome = await runVerify({ version: app.getVersion(), targets: controller.state.targets });
     } catch (error) {
       // Never leave a headless run hanging: report and exit instead.
-      process.stderr.write(`verify: 未捕获异常 ${error instanceof Error ? (error.stack ?? error.message) : String(error)}\n`);
+      writeStderr(`verify: 未捕获异常 ${error instanceof Error ? (error.stack ?? error.message) : String(error)}\n`);
       app.exit(2);
       return;
     }
-    process.stdout.write(`${JSON.stringify(outcome, undefined, 2)}\n`);
-    process.stdout.write(
+    writeStdout(`${JSON.stringify(outcome, undefined, 2)}\n`);
+    writeStdout(
       outcome.failed === 0 ? `verify: ok (${outcome.passed} checks)\n` : `verify: ${outcome.failed} of ${outcome.passed + outcome.failed} checks failed\n`,
     );
     if (outcome.failed > 0) {
@@ -1000,13 +1024,13 @@ const ready = (async () => {
     // Final check: the 退出 button path must really terminate the process. If
     // it does not, this timer keeps the process alive and reports the failure.
     setTimeout(() => {
-      process.stderr.write("verify: recovery:quit 未在 4 秒内退出\n");
+      writeStderr("verify: recovery:quit 未在 4 秒内退出\n");
       app.exit(3);
     }, 4000);
     try {
       await controller.dispatch("recovery:quit", []);
     } catch (error) {
-      process.stderr.write(`verify: recovery:quit 失败 ${error instanceof Error ? error.message : String(error)}\n`);
+      writeStderr(`verify: recovery:quit 失败 ${error instanceof Error ? error.message : String(error)}\n`);
       app.exit(4);
     }
     return;
@@ -1046,7 +1070,7 @@ async function startUiCheck() {
       // Not a failure — the run did the right thing — but it must be visible,
       // otherwise "my --ui-shot was ignored" looks like a bug later.
       outcome.shotRedirected = shotPlan.note;
-      process.stderr.write(`ui-check: ${shotPlan.note}\n`);
+      writeStderr(`ui-check: ${shotPlan.note}\n`);
     }
     outcome.shotDir = path.dirname(shot);
     // The whole point of this run: nothing it writes may live outside the
@@ -1069,11 +1093,11 @@ async function startUiCheck() {
     } catch {
       outcome.issues.push(`ui-check 删除了控制台配置: ${configFile}`);
     }
-    process.stdout.write(`${JSON.stringify(outcome, undefined, 2)}\n`);
-    process.stdout.write(outcome.issues.length === 0 ? "ui-check: ok\n" : `ui-check: ${outcome.issues.length} problem(s)\n`);
+    writeStdout(`${JSON.stringify(outcome, undefined, 2)}\n`);
+    writeStdout(outcome.issues.length === 0 ? "ui-check: ok\n" : `ui-check: ${outcome.issues.length} problem(s)\n`);
     app.exit(outcome.issues.length === 0 ? 0 : 1);
   } catch (error) {
-    process.stderr.write(`ui-check: 未捕获异常 ${error instanceof Error ? (error.stack ?? error.message) : String(error)}\n`);
+    writeStderr(`ui-check: 未捕获异常 ${error instanceof Error ? (error.stack ?? error.message) : String(error)}\n`);
     app.exit(2);
   }
 }
