@@ -96,9 +96,49 @@ const HOME_ENTRIES = [
     key: "skills-manager",
     group: "plugin-state",
     label: "技能管理器的自定义技能目录",
-    desc: "技能管理器登记的额外技能来源目录（roots.json）",
+    desc: "技能管理器登记的来源目录与已安装记录（roots.json / state.json / repositories.json）",
     kind: "files",
-    files: ["skills-manager/roots.json", "skills-manager/state.json"],
+    files: ["skills-manager/roots.json", "skills-manager/state.json", "skills-manager/repositories.json"],
+  },
+  {
+    key: "skill-hub",
+    group: "plugin-state",
+    label: "技能中枢设置",
+    desc: "dsh-skill-hub：禁用技能、自定义分组（tags）、市场来源与配置",
+    kind: "files",
+    files: ["dsh-skill-hub.json"],
+  },
+  {
+    key: "doubao-settings",
+    group: "plugin-state",
+    label: "豆包接入设置",
+    desc: "dsh-connect-doubao-plus 的设置（账号选择、区域等；账号本身在凭据组）",
+    kind: "files",
+    files: ["dsh-connect-doubao.settings.json"],
+  },
+  {
+    key: "windows-mcp",
+    group: "plugin-state",
+    label: "Windows MCP 桥接设置",
+    desc: "windows-mcp-bridge 的设置（超时、排除工具、截图缩放、镜像源、lazyTools、默认授权）",
+    kind: "files",
+    files: ["dsh-windows-mcp.settings.json"],
+  },
+  {
+    key: "prompt-vault",
+    group: "plugin-state",
+    label: "提示词库内容",
+    desc: "dsh-prompt-vault 的提示词 Markdown 与历史版本（默认目录 ~/.dsh/prompt-vault）",
+    kind: "tree",
+    files: ["prompt-vault"],
+  },
+  {
+    key: "instructions",
+    group: "instructions",
+    label: "全局用户指令 AGENTS.md",
+    desc: "数据目录下的全局 AGENTS.md（DSH 自动加载的用户级规则）",
+    kind: "files",
+    files: ["AGENTS.md"],
   },
   {
     key: "agent-huawei",
@@ -192,6 +232,15 @@ const HOME_ENTRIES = [
     secrets: true,
     files: ["openai-gateway/api-key"],
   },
+  {
+    key: "doubao-accounts",
+    group: "secret",
+    label: "豆包账号（含登录态）",
+    desc: "doubao-accounts.json 的账号列表与密封会话；Windows 下用 DPAPI 当前用户加密，换机/换用户无法解密，需要重新登录（非 Windows 的 doubao-credentials.key 一并带走）",
+    kind: "files",
+    secrets: true,
+    files: ["doubao-accounts.json", "doubao-credentials-browser.dpapi", "doubao-credentials.key"],
+  },
 ];
 
 /**
@@ -209,6 +258,9 @@ const EXCLUDED = [
   { match: "cache/", reason: "缓存，可重建" },
   { match: "dsh-runtimes/", reason: "运行时依赖，由应用自带" },
   { match: "state/codex-subscription/", reason: "登录态缓存与诊断日志" },
+  { match: "state/workbuddy/", reason: "WorkBuddy 会话级账号映射，运行态" },
+  { match: "doubao-browser-profile/", reason: "豆包登录用的浏览器配置目录（机器绑定的登录缓存，可重新扫码）" },
+  { match: "dsh-ops/env-backups/", reason: "dsh-ops 插件自己的环境备份（含明文凭据），不是配置" },
   { match: "storages/session_projcache/", reason: "每个会话的项目缓存" },
   { match: "integrations/dsh-im/group-history.sqlite", reason: "群消息历史" },
   { match: "integrations/dsh-im/group-files/", reason: "群文件" },
@@ -218,7 +270,15 @@ const EXCLUDED = [
 ];
 
 /** Home-relative paths that carry credentials. Never restored from a "no secrets" bundle. */
-const SECRET_ENTRIES = [".credentials.yaml", ".dsh-connect-huawei/accounts.json", "workbuddy-vault", "openai-gateway/api-key"];
+const SECRET_ENTRIES = [
+  ".credentials.yaml",
+  ".dsh-connect-huawei/accounts.json",
+  "workbuddy-vault",
+  "openai-gateway/api-key",
+  "doubao-accounts.json",
+  "doubao-credentials-browser.dpapi",
+  "doubao-credentials.key",
+];
 
 function sha256(buffer) {
   return crypto.createHash("sha256").update(buffer).digest("hex");
@@ -263,7 +323,16 @@ function walkTree(root, options = {}) {
   return files;
 }
 
-/** Skill folders: one directory per skill, each with a SKILL.md. */
+/**
+ * Skill folders: one directory per skill, each with a SKILL.md.
+ *
+ * Directory symlinks / junctions are followed. DSH loads `~/.dsh/skills/<name>`
+ * even when it is a link into `~/.cc-switch/skills/<name>` (or a release folder
+ * under ~/.local/share), so the content behind the link is part of the
+ * environment. Skipping links used to drop 67 of 75 skills on this machine.
+ * The backup stores the linked content as real files (the manifest records
+ * `linkTarget` for reference); a restore writes an ordinary directory.
+ */
 function scanSkillRoot(root) {
   if (!isDirectory(root)) return [];
   let entries;
@@ -274,15 +343,23 @@ function scanSkillRoot(root) {
   }
   const skills = [];
   for (const entry of entries) {
-    if (!entry.isDirectory() || entry.isSymbolicLink()) continue;
     const dir = path.join(root, entry.name);
-    const main = ["SKILL.md", "skill.md", "README.md"].map((name) => path.join(dir, name)).find((file) => isFile(file));
+    let real;
+    try {
+      real = fs.realpathSync(dir);
+      if (!fs.statSync(real).isDirectory()) continue;
+    } catch {
+      continue;
+    }
+    const main = ["SKILL.md", "skill.md", "README.md"].map((name) => path.join(real, name)).find((file) => isFile(file));
     if (main === undefined) continue;
-    const files = walkTree(dir);
+    const files = walkTree(real);
     const front = readFrontmatter(main);
     skills.push({
       name: entry.name,
       dir,
+      realDir: real,
+      linkTarget: entry.isSymbolicLink() ? real : undefined,
       main,
       mainName: path.basename(main),
       bytes: files.reduce((sum, file) => sum + file.bytes, 0),
@@ -294,6 +371,43 @@ function scanSkillRoot(root) {
   }
   skills.sort((left, right) => left.name.localeCompare(right.name, "en"));
   return skills;
+}
+
+/** Top-level directories of a local plugin that are never source code. */
+const LOCAL_PLUGIN_SKIP = new Set(["node_modules", ".git", "_prev", ".turbo", "coverage", ".cache"]);
+
+/**
+ * Source files of a local (`link:`) plugin, relative to its root.
+ *
+ * A local plugin is a working copy on disk, not a package: if the machine dies
+ * the profile's `link:` path has nothing behind it. The backup therefore carries
+ * the working copy itself (minus node_modules, git history and `_prev` copies),
+ * so a restore can put the source back at the recorded path even without a git
+ * remote. Symlinks inside the tree are skipped like `walkTree` does.
+ */
+function localPluginSourceFiles(root) {
+  if (!isDirectory(root)) return [];
+  const files = [];
+  const stack = [{ dir: root, prefix: "" }];
+  while (stack.length > 0) {
+    const current = stack.pop();
+    let entries;
+    try {
+      entries = fs.readdirSync(current.dir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const entry of entries) {
+      const relative = current.prefix === "" ? entry.name : `${current.prefix}/${entry.name}`;
+      if (LOCAL_PLUGIN_SKIP.has(entry.name)) continue;
+      if (entry.isSymbolicLink()) continue;
+      const absolute = path.join(current.dir, entry.name);
+      if (entry.isDirectory()) stack.push({ dir: absolute, prefix: relative });
+      else if (entry.isFile()) files.push({ relative, absolute, bytes: fileSizeOrZero(absolute) });
+    }
+  }
+  files.sort((left, right) => left.relative.localeCompare(right.relative, "en"));
+  return files;
 }
 
 /** The small YAML header a SKILL.md starts with, read without a YAML parser. */
@@ -391,7 +505,15 @@ function collect(home, options = {}) {
   const plugins = Object.entries(dependencies).map(([name, spec]) => {
     const local = /^(?:link|file):/iu.test(String(spec));
     const row = { name, spec: String(spec), local };
-    if (local) Object.assign(row, describeLocalPlugin(profileDir, name, String(spec)));
+    if (local) {
+      Object.assign(row, describeLocalPlugin(profileDir, name, String(spec)));
+      if (row.exists === true && typeof row.path === "string") {
+        const files = localPluginSourceFiles(row.path);
+        row.sourceBundled = true;
+        row.sourceFiles = files.length;
+        row.sourceBytes = files.reduce((sum, file) => sum + file.bytes, 0);
+      }
+    }
     return row;
   });
 
@@ -405,7 +527,21 @@ function collect(home, options = {}) {
   });
 
   const present = groups.filter((entry) => entry.included !== false && entry.files.length > 0);
-  const bytes = present.reduce((sum, entry) => sum + entry.bytes, 0) + skillRootRows.reduce((sum, root) => sum + root.skills.reduce((inner, skill) => inner + skill.bytes, 0), 0);
+  const localPlugins = plugins.filter((plugin) => plugin.local === true);
+  const bytes =
+    present.reduce((sum, entry) => sum + entry.bytes, 0) +
+    skillRootRows.reduce((sum, root) => sum + root.skills.reduce((inner, skill) => inner + skill.bytes, 0), 0) +
+    localPlugins.reduce((sum, plugin) => sum + (plugin.sourceBytes ?? 0), 0);
+  const notes = unsupportedNotes(profileDir);
+  const linkedSkills = skillRootRows.reduce((sum, root) => sum + root.skills.filter((skill) => skill.linkTarget !== undefined).length, 0);
+  if (linkedSkills > 0) {
+    notes.push(`${linkedSkills} 个技能是指向其他目录的符号链接（如 ~/.dsh/skills → ~/.cc-switch/skills）：已按链接目标的内容整目录打包，恢复后是实体目录。`);
+  }
+  const bundledLocal = localPlugins.filter((plugin) => plugin.sourceBundled === true);
+  if (bundledLocal.length > 0) {
+    notes.push(`${bundledLocal.length} 个本地插件的源码已随包打包（不含 node_modules、.git、_prev）；恢复时目录不存在会写回原路径，有 remote 的也可 clone。`);
+  }
+  notes.push("豆包账号的密封会话在 Windows 上用 DPAPI 当前用户密钥加密：换机或换用户后无法解密，需要重新登录（账号列表仍会恢复）。");
 
   return {
     format: BACKUP_FORMAT,
@@ -419,13 +555,13 @@ function collect(home, options = {}) {
     groups,
     plugins,
     registryPlugins: plugins.filter((plugin) => plugin.local !== true),
-    localPlugins: plugins.filter((plugin) => plugin.local === true),
+    localPlugins,
     skillRoots: skillRootRows,
     skillCount: skillRootRows.reduce((sum, root) => sum + root.skills.length, 0),
     includeSecrets,
     bytes,
     excluded: EXCLUDED,
-    unsupported: unsupportedNotes(profileDir, dependencies),
+    unsupported: notes,
   };
 }
 
@@ -464,17 +600,10 @@ function describeEntry(home, profileName, entry) {
 }
 
 /** Config that lives somewhere this bundle cannot reach, stated rather than hidden. */
-function unsupportedNotes(profileDir, dependencies) {
+function unsupportedNotes(profileDir) {
   const notes = [];
-  const linked = Object.entries(dependencies).filter(([, spec]) => /^(?:link|file):/iu.test(String(spec)));
-  if (linked.length > 0) {
-    notes.push(
-      `${linked.length} 个本地插件（${linked.map(([name]) => name).join("、")}）只记录路径与 git 提交，源码不在备份里。` +
-        "恢复时按 remote 重新 clone；没有 remote 的目录需要你自己拷过去。",
-    );
-  }
   if (isDirectory(path.join(profileDir, "node_modules"))) {
-    notes.push("node_modules 不进备份：联网插件按清单重新安装，本地插件靠重新 link。");
+    notes.push("node_modules 不进备份：联网插件按清单重新安装，本地插件按清单重新 link 或写回随包源码。");
   }
   return notes;
 }
@@ -518,7 +647,8 @@ function buildArchive(home, options = {}) {
   const manifestSkills = [];
   for (const root of collected.skillRoots) {
     for (const skill of root.skills) {
-      const files = walkTree(skill.dir);
+      // A linked skill is stored as its target's content (see scanSkillRoot).
+      const files = walkTree(skill.realDir ?? skill.dir);
       let bytes = 0;
       for (const file of files) {
         if (file.bytes > MAX_ENTRY_BYTES) continue;
@@ -541,8 +671,48 @@ function buildArchive(home, options = {}) {
         displayName: skill.displayName,
         summary: skill.summary,
         version: skill.version,
+        linkTarget: skill.linkTarget,
       });
     }
+  }
+
+  // Local (`link:`) plugin working copies travel with the bundle. A git remote
+  // is recorded when present, but it is not guaranteed (two of this machine's
+  // thirteen local plugins have none), and even a remote does not capture
+  // uncommitted work — the source itself is the only complete answer.
+  const manifestLocalPlugins = [];
+  for (const plugin of collected.localPlugins) {
+    const row = {
+      name: plugin.name,
+      spec: plugin.spec,
+      path: plugin.path,
+      exists: plugin.exists === true,
+      remote: plugin.remote,
+      commit: plugin.commit,
+    };
+    if (plugin.exists === true && typeof plugin.path === "string") {
+      const files = localPluginSourceFiles(plugin.path);
+      const prefix = `files/local-plugins/${manifestLocalPlugins.length}/`;
+      let bundledFiles = 0;
+      let bundledBytes = 0;
+      for (const file of files) {
+        if (file.bytes > MAX_ENTRY_BYTES) continue;
+        let data;
+        try {
+          data = fs.readFileSync(file.absolute);
+        } catch {
+          continue;
+        }
+        entries.push({ name: `${prefix}${file.relative}`, data });
+        bundledFiles += 1;
+        bundledBytes += data.length;
+      }
+      row.bundled = true;
+      row.bundlePrefix = prefix;
+      row.bundleFiles = bundledFiles;
+      row.bundleBytes = bundledBytes;
+    }
+    manifestLocalPlugins.push(row);
   }
 
   const manifest = {
@@ -564,14 +734,7 @@ function buildArchive(home, options = {}) {
       bundles: collected.bundles,
     },
     registryPlugins: collected.registryPlugins.map((plugin) => ({ name: plugin.name, spec: plugin.spec })),
-    localPlugins: collected.localPlugins.map((plugin) => ({
-      name: plugin.name,
-      spec: plugin.spec,
-      path: plugin.path,
-      exists: plugin.exists === true,
-      remote: plugin.remote,
-      commit: plugin.commit,
-    })),
+    localPlugins: manifestLocalPlugins,
     skills: manifestSkills,
     files: manifestFiles,
     excluded: collected.excluded,
@@ -595,14 +758,15 @@ function readmeText(manifest) {
     "包含内容：",
     "  manifest.json        本包的完整清单（插件、技能、每个文件的哈希）",
     "  files/home/…          Profile 清单、补丁层、各插件设置等原始文件",
-    "  files/skills/…        ~/.dsh/skills 与 ~/.agents/skills 下的技能目录",
+    "  files/skills/…        ~/.dsh/skills 与 ~/.agents/skills 下的技能目录（含符号链接指向的内容）",
+    "  files/local-plugins/… 本地（link:）插件的源码（不含 node_modules、.git、_prev）",
     "",
     manifest.includesSecrets
-      ? "⚠ 本包包含凭据（.credentials.yaml、登录令牌、accessKey）。它等同于账号密码，请勿分享或上传到公开位置。"
+      ? "⚠ 本包包含凭据（.credentials.yaml、登录令牌、accessKey、豆包账号等）。它等同于账号密码，请勿分享或上传到公开位置。豆包账号的密封会话在 Windows 上用 DPAPI 当前用户密钥加密，换机/换用户无法解密，需要重新登录。"
       : "本包不含任何凭据：恢复后需要重新登录各账号。",
     "",
     "不包含：node_modules（可用 pnpm 重新安装）、会话历史、回滚快照、附件、缓存。",
-    "本地插件只记录路径与 git 提交，源码不在本包内。",
+    "本地插件同时记录路径、git remote/commit 与随包源码；恢复时目录不存在会先写回源码，再按 remote clone 缺失的。",
     "",
     "恢复方式：DSH 恢复器 → 环境备份 → 从此文件恢复。",
   ].join("\r\n");
@@ -773,10 +937,37 @@ function planRestore(home, file, options = {}) {
     });
   }
 
+  // Local (`link:`) plugin sources bundled with the backup. They are only
+  // written when the recorded folder does not exist: an existing working copy
+  // (same machine, or restored by hand) is never overwritten by a restore.
+  for (const plugin of manifest.localPlugins ?? []) {
+    if (typeof plugin.bundlePrefix !== "string" || plugin.bundlePrefix === "") continue;
+    if (typeof plugin.path !== "string" || plugin.path === "") continue;
+    const target = path.resolve(plugin.path);
+    if (target === path.parse(target).root) continue; // never write into a drive root
+    const prefix = plugin.bundlePrefix;
+    const files = [...peeked.entries.entries()]
+      .filter(([name]) => name.startsWith(prefix))
+      .map(([name, buffer]) => ({ relative: name.slice(prefix.length), data: buffer }))
+      .filter((file) => isSafeRelative(file.relative));
+    if (files.length === 0) continue;
+    if (isDirectory(target)) continue;
+    actions.push({
+      kind: "local-plugin",
+      source: prefix,
+      target,
+      bytes: files.reduce((sum, file) => sum + file.data.length, 0),
+      files,
+      state: "new",
+      label: plugin.name,
+    });
+  }
+
   const localPlugins = (manifest.localPlugins ?? []).map((plugin) => ({
     ...plugin,
     present: typeof plugin.path === "string" && isDirectory(plugin.path),
     cloneable: typeof plugin.remote === "string" && plugin.remote !== "",
+    bundled: typeof plugin.bundlePrefix === "string" && plugin.bundlePrefix !== "",
   }));
 
   const secrets = peeked.includesSecrets;
@@ -809,6 +1000,15 @@ function normaliseEntry(entry) {
   const relative = name.slice("files/home/".length);
   if (relative === "" || relative.split("/").includes("..")) return undefined;
   return relative;
+}
+
+/** A zip-internal relative path that cannot escape the directory it is written to. */
+function isSafeRelative(relative) {
+  if (typeof relative !== "string" || relative === "") return false;
+  const name = relative.replace(/\\/gu, "/");
+  if (name.startsWith("/") || /^[A-Za-z]:/u.test(name)) return false;
+  const parts = name.split("/");
+  return parts.every((part) => part !== "" && part !== "." && part !== "..");
 }
 
 /**
@@ -888,6 +1088,19 @@ function applyRestore(plan, options = {}) {
       writeFileAtomic(target, file.data);
     }
     written.push({ target: action.target, bytes: action.bytes, group: "skill" });
+  }
+
+  for (const action of plan.actions.filter((entry) => entry.kind === "local-plugin")) {
+    if (isDirectory(action.target)) {
+      skipped.push({ target: action.target, reason: "本地插件目录已存在，保留现有源码" });
+      continue;
+    }
+    for (const file of action.files) {
+      const target = path.join(action.target, ...file.relative.split("/"));
+      ensureDir(path.dirname(target));
+      writeFileAtomic(target, file.data);
+    }
+    written.push({ target: action.target, bytes: action.bytes, group: "local-plugin" });
   }
 
   return { written, skipped, profileName };

@@ -2043,9 +2043,10 @@ function renderCheckpoints() {
 
 const BACKUP_GROUP_LABEL = {
   profile: "Profile 与插件清单",
-  "plugin-state": "插件设置",
+  "plugin-state": "插件设置与数据",
   agent: "Agent 与专家",
   workspace: "工作区",
+  instructions: "用户指令",
   secret: "凭据",
 };
 
@@ -2094,7 +2095,7 @@ function renderBackup() {
     });
     node.push(
       hint(
-        "导出的是「配置」而不是运行产物：Profile 清单、补丁层（各插件的设置）、技能目录与各插件自己的设置文件。node_modules、会话历史、回滚快照、附件与缓存都不进包 —— 它们要么能用 pnpm 重新装出来，要么属于历史记录。",
+        "导出的是「配置」而不是运行产物：Profile 清单、补丁层（各插件的设置）、各插件自己的设置文件与数据（含提示词库）、技能目录（符号链接按目标内容打包）以及本地插件的源码。node_modules、会话历史、回滚快照、附件与缓存都不进包 —— 它们要么能用 pnpm 重新装出来，要么属于历史记录。",
       ),
       card({
         icon: "🧳",
@@ -2110,14 +2111,14 @@ function renderBackup() {
       }),
       plan.withSecretsLabel === undefined
         ? undefined
-        : hint("「含凭据」会把 .credentials.yaml、WorkBuddy 登录令牌、华为云 accessKey 与本地网关 Key 一并写入：那个文件等同于你的账号密码，不要上传到公开位置或发给别人。"),
+        : hint("「含凭据」会把 .credentials.yaml、WorkBuddy 登录令牌、华为云 accessKey、豆包账号与本地网关 Key 一并写入：那个文件等同于你的账号密码，不要上传到公开位置或发给别人。豆包账号的密封会话在 Windows 上用 DPAPI 当前用户密钥加密，换机/换用户后需要重新登录。"),
     );
 
     if (plan.localPlugins.length > 0) {
       node.push(
         card({
-          title: "本地插件（源码不在备份里）",
-          desc: "这些插件是 `link:` 指向的本机工作副本。备份只记路径与 git 提交；恢复时按 remote 重新 clone，没有 remote 的需要你自己把目录拷过去。",
+          title: "本地插件（源码随包）",
+          desc: "这些插件是 `link:` 指向的本机工作副本。源码目录（不含 node_modules、.git、_prev）会随备份打包；恢复时目录不存在会先把源码写回原路径，有 remote 的也可 clone。",
           body: el(
             "div",
             { class: "list" },
@@ -2125,8 +2126,16 @@ function renderBackup() {
               row({
                 name: plugin.name,
                 mono: true,
-                sub: plugin.cloneable ? `${plugin.path ?? "?"} · 可从 ${plugin.remote} 恢复${plugin.commit === undefined ? "" : ` @ ${plugin.commit}`}` : `${plugin.path ?? "路径未记录"} · 没有 git remote，恢复后需手动放置`,
-                side: [plugin.exists === true ? chip("目录在", "ok") : chip("目录缺失", "warn"), plugin.cloneable ? chip("可 clone", "ok") : chip("手动", "warn")],
+                sub: joinSub(
+                  plugin.path ?? "路径未记录",
+                  plugin.bundled === true ? `源码随包 ${plugin.sourceFiles ?? "?"} 个文件 · ${formatBytes(plugin.sourceBytes ?? 0)}` : undefined,
+                  plugin.cloneable ? `可从 ${plugin.remote} 恢复${plugin.commit === undefined ? "" : ` @ ${plugin.commit}`}` : "没有 git remote",
+                ),
+                side: [
+                  plugin.exists === true ? chip("目录在", "ok") : chip("目录缺失", "warn"),
+                  plugin.bundled === true ? chip("源码随包", "ok") : undefined,
+                  plugin.cloneable ? chip("可 clone", "ok") : chip("手动", "warn"),
+                ],
               }),
             ),
           ),

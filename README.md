@@ -107,12 +107,13 @@ DSH 的配置散落在数据目录的十几个位置：Profile 的 `package.json
 | 分组 | 内容 | 为什么值得带上 |
 | --- | --- | --- |
 | Profile 与插件清单 | `package.json`（依赖 + 启用的插件层）、`cordis.patch.yml`（**每个插件的设置都在这里**）、`cordis.yml`、`pnpm-workspace.yaml`、`pnpm-lock.yaml` | 决定装什么、开什么、各插件怎么配 |
-| 插件设置 | 插件市场分组/区域/禁用表、技能管理器的自定义技能目录、华为云账号偏好、免费模型设置、渠道包设置、IM 侧栏与语言 | 这些是插件自己的 JSON，不在 Profile 里，容易被忽略 |
+| 插件设置与数据 | 插件市场分组/区域/禁用表、技能管理器的来源开关与已安装记录（`state.json` / `repositories.json`）、**技能中枢**（`dsh-skill-hub.json`：禁用表、自定义分组、市场源）、**豆包接入设置**、**Windows MCP 桥接设置**、**提示词库内容**（`prompt-vault/` 整目录）、华为云账号偏好、免费模型设置、渠道包设置、IM 侧栏与语言 | 这些是插件自己的 JSON / 数据，不在 Profile 里，容易被忽略 |
 | Agent 与专家 | `agency-expert-personas.json`、`agency-subagents.json`、`agency-subagent-ids.json` | 自定义专家人格与子代理登记 |
 | 工作区 | `storages/workspace.json`、`archive_manager_favorites.json` | 工作区路径、标题与排序 |
-| 技能 | `~/.dsh/skills/*` 与 `~/.agents/skills/*`，**整个目录**（不止 `SKILL.md`，随附脚本与资料一起走） | 自建技能往往是纯手工产物，丢了最心疼 |
+| 用户指令 | `AGENTS.md`（数据目录下的全局用户指令） | 换机后 DSH 自动加载的用户级规则 |
+| 技能 | `~/.dsh/skills/*` 与 `~/.agents/skills/*`，**整个目录**（不止 `SKILL.md`，随附脚本与资料一起走）；**目录符号链接/junction 跟随到目标内容一起打包**（本机 `~/.dsh/skills` 的 67 个链接 → `~/.cc-switch/skills`，以及 `~/.agents/skills/jimeng-drama`） | 自建技能往往是纯手工产物，丢了最心疼；链接技能恢复后是实体目录 |
 | MCP 连接器 | `storages/mcp_connector.json` | 已连接的服务器、治理策略与工具目录 |
-| 凭据（**需单独勾选**） | `.credentials.yaml`、`.dsh-connect-huawei/accounts.json`、`workbuddy-vault/`、`openai-gateway/api-key` | 不勾就要重新登录每家账号 |
+| 凭据（**需单独勾选**） | `.credentials.yaml`、`.dsh-connect-huawei/accounts.json`、`workbuddy-vault/`（WorkBuddy 各区域登录令牌）、`openai-gateway/api-key`、**豆包账号**（`doubao-accounts.json`、`doubao-credentials-browser.dpapi`、`doubao-credentials.key`） | 不勾就要重新登录每家账号；豆包密封会话在 Windows 上用 DPAPI 当前用户密钥加密，换机/换用户无法解密，只能保留账号列表、需重新登录 |
 
 #### 不备份什么（页面里逐条列出，不藏）
 
@@ -125,9 +126,10 @@ IM 的群历史与群文件、`profiles/.dsh-recovery/`（恢复器自己的检�
 
 - **联网插件**：记 npm 包名与版本（`dshmarket@^1.73.14` 这种）。恢复后按清单跑一次
   `pnpm install`，由 pnpm 装回来；版本写法原样保留，所以 `^` 范围也还在。
-- **本地插件**（`link:` 依赖）：源码**不在**包里（它们本来就在你自己的仓库里），
-  只记路径 + git remote + 提交 SHA。恢复时目录已存在就直接用，不存在就按 remote
-  clone 到原来的路径并切到记录的提交；没有 remote 的会在页面上标成「需要手动放置」。
+- **本地插件**（`link:` 依赖）：源码目录**随包打包**（不含 `node_modules`、`.git`、`_prev`），
+  同时记录路径 + git remote + 提交 SHA。恢复时目录已存在就直接用（不覆盖现有工作副本）；
+  不存在就先把随包源码写回原路径，再对仍然缺失且有 remote 的目录 clone 并切到记录的提交。
+  没有 remote 的目录（本机是 `@local/dsh-xmind-viewer` 与 `dsh-connect-doubao-plus`）也能靠随包源码恢复。
 
 #### 恢复前会告诉你将要改什么
 
@@ -136,8 +138,8 @@ IM 的群历史与群文件、`profiles/.dsh-recovery/`（恢复器自己的检�
 确认之后：
 
 1. 自动创建**检查点**（可随时从「回滚」页退回去）；
-2. 写回配置文件（Profile 清单**最后**写，因为它是下次启动去装插件的依据）；
-3. 按 remote clone 缺失的本地插件；
+2. 写回配置文件、技能与本地插件随包源码（Profile 清单**最后**写，因为它是下次启动去装插件的依据）；
+3. 对仍然缺失的本地插件按 remote clone；
 4. 用 pnpm 重装联网插件（失败会明确报出来，配置已经写好了，可以只重试这一步）。
 
 #### 凭据：默认不带，带了就等于密码
@@ -474,10 +476,10 @@ DSH Desktop 的应用内更新有两个**宿主侧**缺陷，都定位到了具�
 | 命令 | 覆盖范围 | 是否改动磁盘 |
 | --- | --- | --- |
 | `--self-check` | 只读链路：目标探测、Profile 清单与补丁解析、检查点列表、运行状态 | 完全不写 |
-| `--verify` | 全部写操作：插件启用/禁用/**一键启用全部（含补丁层 disabled 解除）**/卸载/还原/永久删除、**插件来源分类（本地/联网/内置）与「打开」目标解析**、**版本兼容判定（不兼容被标记且写明 engines.dsh 与当前版本、兼容不标记、更新器与 Profile 读取器给出同一结论、精确版本豁免生效/只对登记的版本生效、损坏的 compatibility.json 只告警不报错、删掉豁免后恢复）**、检查点创建/恢复/删除/**一键删除全部**、**手动指定/移除安装位置**（含无效目录拒绝）、**插件市场缺失/已装的判定与安装**、**重启按钮补丁的安装/还原往返与「应用更新后旧备份不被当作可还原」**、**环境备份导出/预览/恢复到空目录/恶意包拒绝**、**残留 cookie 的识别/预览不写/备份/恢复/运行中拒绝清理**、**自检不真的弹出资源管理器**、**修复不擅自重新启用已禁用的插件**、**版本比较（1.10 > 1.9、rc < 正式版）、scope 包名编码、registry 读 .npmrc、查不到不算最新、一键升级跳过本地/未装且单点失败不中断、自身更新拒绝脏工作区/无 .git 明确报错**、安全模式启动、停止（精确匹配进程）、诊断包导出 | 只写一次性 fixture 与 `.safemode\`，结束前自清理 |
+| `--verify` | 全部写操作：插件启用/禁用/**一键启用全部（含补丁层 disabled 解除）**/卸载/还原/永久删除、**插件来源分类（本地/联网/内置）与「打开」目标解析**、**版本兼容判定（不兼容被标记且写明 engines.dsh 与当前版本、兼容不标记、更新器与 Profile 读取器给出同一结论、精确版本豁免生效/只对登记的版本生效、损坏的 compatibility.json 只告警不报错、删掉豁免后恢复）**、检查点创建/恢复/删除/**一键删除全部**、**手动指定/移除安装位置**（含无效目录拒绝）、**插件市场缺失/已装的判定与安装**、**重启按钮补丁的安装/还原往返与「应用更新后旧备份不被当作可还原」**、**环境备份导出/预览/恢复到空目录/恶意包拒绝/符号链接技能按目标内容打包并恢复为实体目录/无 remote 本地插件源码随包并可写回缺失路径**、**残留 cookie 的识别/预览不写/备份/恢复/运行中拒绝清理**、**自检不真的弹出资源管理器**、**修复不擅自重新启用已禁用的插件**、**版本比较（1.10 > 1.9、rc < 正式版）、scope 包名编码、registry 读 .npmrc、查不到不算最新、一键升级跳过本地/未装且单点失败不中断、自身更新拒绝脏工作区/无 .git 明确报错**、安全模式启动、停止（精确匹配进程）、诊断包导出 | 只写一次性 fixture 与 `.safemode\`，结束前自清理 |
 | `--ui-check` | 真开窗口渲染一遍界面：**八个**页签的数量与名称（并断言不再有独立的「插件更新」与「切换 Profile」）、`window.recovery` 桥接口、两个「一键」按钮的存在与禁用态、**诊断页「安装位置」按钮**、**插件行「打开」按钮与来源标签**、**不兼容标记与原因成对出现、汇总行数出的数量与行上实际标记的数量一致**、**快速恢复面板顶部的「重启按钮」卡片（已安装时不出现「加入重启按钮」、未安装时必须有且文案为「加入重启按钮」、无 `undefined` 文字）**、**市场卡片按装没装显示「安装插件市场」或「升级到最新」**、**页脚在未运行/运行中两种状态下的按钮组合**（防 `undefined` 文字）、点开「重启按钮」页签后的活动面板与按钮可用性、**「环境备份」页签的两个导出按钮与「不含凭据」措辞**、**「残留的登录 cookie」卡片的存在、「文件被占用时不报条目数」的措辞**、**不渲染「内置组件」分组**、**每组内已禁用的排在最后**（按 DOM 行序断言，不只是看文案）、**「检测更新」被真实点击一次并断言版本箭头（`x.y.z → a.b.c`）渲染在插件行里、不再有独立的「插件更新」卡片、按钮存在且无更新时「一键升级」禁用**、**「更新恢复器」卡片与按钮的存在与禁用态**，并截图（含快速恢复 / 插件管理 / 回滚 / 收录插件 / 环境备份 / 数据与 Profile / 诊断七张附加截图，外加单独滚到视野的残留 cookie 卡片与「更新恢复器」卡片） | 只写截图 |
 
-`--verify`（182 项检查）在每次运行时构造一个合成环境 `\.runtime\verify-<时间戳>\`：
+`--verify`（186 项检查）在每次运行时构造一个合成环境 `\.runtime\verify-<时间戳>\`：
 一份假的安装目录（`resources\app\package.json` 声明为 `@deepseek-ai/dsh-desktop`）和一份假的
 Profile，然后用**内存里的** `config` 指向它去跑真实动作，因此：
 
@@ -550,6 +552,31 @@ dsh-recovery/
 - 自动扫描只找常见根目录下的一层子目录；装在别处需要用**诊断 → 安装位置**手动指定（见上）。
 
 ## 版本记录
+
+### 2026-12-31 · v2.1.0 · 环境备份补齐插件设置、账号、链接技能与本地插件源码；恢复器运行时更新到 Electron 44.11.5
+
+- 版本号 `2.0.0` → **`2.1.0`**（`app/package.json` 与 `restart-button/lib/patch.cjs` 的 `TOOL_VERSION`；`state.json` 的 `toolVersion` 同步）。
+- **环境备份补齐**（按 2026-12-31 的审计）：
+  - 新增插件设置/数据：`dsh-skill-hub.json`（技能中枢禁用表、自定义分组、市场源）、`dsh-connect-doubao.settings.json`、
+    `dsh-windows-mcp.settings.json`、`prompt-vault/`（提示词库整目录）、`AGENTS.md`（全局用户指令）；
+    `skills-manager` 补上 `repositories.json`（已安装记录；`roots.json` 已不存在但仍兼容旧备份）。
+  - 新增凭据组：豆包账号 `doubao-accounts.json`、`doubao-credentials-browser.dpapi`、`doubao-credentials.key`
+    （仅「含凭据」时导出；Windows 上 DPAPI 当前用户加密，换机/换用户需重新登录；`SECRET_ENTRIES` 同步，声明不含凭据的包不会还原它们）。
+  - **技能跟随符号链接**：`~/.dsh/skills` 下 67 个指向 `~/.cc-switch/skills` 的链接、`~/.agents/skills/jimeng-drama`
+    以前被跳过（只备份 7 个实体目录），现在按目标内容整目录打包（本机技能从 112 个变为 180 个，恢复后为实体目录）。
+  - **本地插件源码随包**：13 个 `link:` 插件的工作副本（不含 `node_modules`/`.git`/`_prev`，本机约 7.6 MB）一并打包，
+    并记录 `bundlePrefix`；恢复时目录不存在会先把源码写回原路径，已有目录不覆盖，仍然缺失且有 remote 的再 clone。
+    两个没有 remote 的插件（`@local/dsh-xmind-viewer`、`dsh-connect-doubao-plus`）也能恢复。
+  - 面板文案与 README 同步；`--verify` 新增 4 条断言（无 remote 本地插件源码随包、符号链接技能按目标内容打包、
+    符号链接技能恢复为实体目录、本地插件源码写回缺失原路径）。
+- **恢复器运行时更新**：`node setup-runtime.js` 重新从当前 DSH 安装目录硬链接运行时，Electron `44.7.0` → **`44.11.5`**
+  （Node 24.22.3、Chrome 152.0.7977.169），`.runtime/runtime.json` 同步更新；`--self-check` 0 issues。
+- 自检：`--verify` **186/186**（新增 4 条备份断言全过）、`--ui-check` **0 issues / 11 张截图**、
+  `--self-check` **0 issues**（v2.1.0 · Electron 44.11.5 · 目标 0.4.0-rc.2）、`node --test` **23/23**。
+  环境备份面板实测：180 个技能、13 个本地插件（源码随包）、插件设置与数据 20 个文件。
+- 顺带：DSH 已更新到 **0.4.0-rc.2**（`327753d5d265`），重启按钮补丁被整包替换后**自动重建成功**并已装回
+  （`.runtime\payload\0.4.0-rc.2-327753d5d265\`，`status` 两个条目「已安装（= 载荷）」）；`state.json` 的
+  `toolVersion` 随之刷新为 2.1.0。docs 11 张界面截图刷新为 v2.1.0 界面。
 
 ### 2026-12-27 · v2.0.0 · 适配 DSH 0.4.0-rc.1
 

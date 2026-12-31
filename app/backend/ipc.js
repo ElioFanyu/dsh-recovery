@@ -433,6 +433,9 @@ class RecoveryController {
             path: plugin.path,
             exists: plugin.exists === true,
             cloneable: typeof plugin.remote === "string" && plugin.remote !== "",
+            bundled: plugin.sourceBundled === true,
+            sourceFiles: plugin.sourceFiles,
+            sourceBytes: plugin.sourceBytes,
             remote: plugin.remote,
             commit: typeof plugin.commit === "string" ? plugin.commit.slice(0, 12) : undefined,
           })),
@@ -1368,10 +1371,12 @@ class RecoveryController {
         this.requireIdle();
         const checkout = await this.autoCheckpoint(`恢复备份 ${path.basename(file)} 之前`);
 
-        // Local plugin sources first: the profile manifest written below points
-        // at them, and a dangling `link:` makes pnpm install fail outright.
-        const localResults = includeLocalPlugins ? backup.restoreLocalPlugins(plan.localPlugins, { clone: true }) : [];
+        // Apply the bundle first: it writes bundled local-plugin sources (for
+        // folders that do not exist yet), skills and config. Then local-plugin
+        // recovery only has to clone the remote-backed folders still missing —
+        // both happen before pnpm install, which would fail on a dangling link.
         const applied = backup.applyRestore(plan, { home });
+        const localResults = includeLocalPlugins ? backup.restoreLocalPlugins(plan.localPlugins, { clone: true }) : [];
 
         // Registry plugins come back through pnpm, using the restored manifest
         // as the source of truth. A failure here is reported, not swallowed:
@@ -1443,6 +1448,9 @@ class RecoveryController {
         path: plugin.path,
         present: plugin.present === true,
         cloneable: plugin.cloneable === true,
+        bundled: plugin.bundled === true,
+        bundleFiles: plugin.bundleFiles,
+        bundleBytes: plugin.bundleBytes,
         remote: plugin.remote,
         commit: typeof plugin.commit === "string" ? plugin.commit.slice(0, 12) : undefined,
       })),

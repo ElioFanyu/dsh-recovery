@@ -358,6 +358,27 @@ async function verifyBackup(controller, fixture, result) {
   const manifestPath = path.join(profileDir, "package.json");
   const withLink = readJson(manifestPath);
   withLink.value.dependencies = { ...withLink.value.dependencies, "fake-backup-linked": `link:${linkedTarget}` };
+
+  // A local plugin WITHOUT a git remote: the backup must carry its source.
+  const localOnly = path.join(fixture.work, "local-plugin-no-remote");
+  ensureDir(path.join(localOnly, "src"));
+  writeJsonAtomic(path.join(localOnly, "package.json"), { name: "fake-local-only", version: "1.0.0" });
+  fs.writeFileSync(path.join(localOnly, "src", "index.js"), "export const answer = 42;\n");
+  withLink.value.dependencies = { ...withLink.value.dependencies, "fake-local-only": `link:${localOnly}` };
+
+  // A skill that is a directory symlink/junction into another folder (the shape
+  // ~/.dsh/skills uses for ~/.cc-switch/skills): its content must travel too.
+  const linkedSkillSource = path.join(fixture.work, "linked-skill-src");
+  ensureDir(linkedSkillSource);
+  fs.writeFileSync(path.join(linkedSkillSource, "SKILL.md"), "---\nname: linked-skill\ndescription: linked skill\n---\nbody\n");
+  fs.writeFileSync(path.join(linkedSkillSource, "helper.txt"), "linked-content\n");
+  ensureDir(path.join(home, "skills"));
+  const linkedSkillPath = path.join(home, "skills", "linked-skill");
+  try {
+    fs.symlinkSync(linkedSkillSource, linkedSkillPath, "junction");
+  } catch {
+    fs.symlinkSync(linkedSkillSource, linkedSkillPath, "dir");
+  }
   writeJsonAtomic(manifestPath, withLink.value);
   await controller.dispatch("recovery:refresh", []);
 
@@ -401,6 +422,20 @@ async function verifyBackup(controller, fixture, result) {
     "环境备份: 本地插件记录了路径与 git remote",
     localRow !== undefined && localRow.path === linkedTarget && localRow.remote === "https://example.invalid/fake-backup-linked.git" && localRow.commit === "0123456789abcdef0123456789abcdef01234567",
     localRow === undefined ? "本地插件没有进清单" : JSON.stringify({ path: localRow.path, remote: localRow.remote, commit: localRow.commit }),
+  );
+  const localOnlyRow = (manifest.localPlugins ?? []).find((plugin) => plugin.name === "fake-local-only");
+  result.ok(
+    "环境备份: 没有 remote 的本地插件源码随包",
+    localOnlyRow !== undefined && localOnlyRow.bundled === true && localOnlyRow.bundleFiles >= 2 &&
+      peeked.entries.has(`${localOnlyRow.bundlePrefix}src/index.js`),
+    localOnlyRow === undefined ? "没有进清单" : JSON.stringify({ bundled: localOnlyRow.bundled, files: localOnlyRow.bundleFiles, prefix: localOnlyRow.bundlePrefix }),
+  );
+  const linkedSkillRow = (manifest.skills ?? []).find((skill) => skill.name === "linked-skill");
+  result.ok(
+    "环境备份: 符号链接技能按目标内容打包",
+    linkedSkillRow !== undefined && linkedSkillRow.linkTarget === linkedSkillSource &&
+      [...peeked.entries.keys()].some((name) => name.includes("/linked-skill/") && name.endsWith("helper.txt")),
+    linkedSkillRow === undefined ? "链接技能没有进清单" : JSON.stringify({ linkTarget: linkedSkillRow.linkTarget }),
   );
   result.ok(
     "环境备份: 明确列出未进包的内容",
@@ -455,6 +490,40 @@ async function verifyBackup(controller, fixture, result) {
     skillTargets.every((skillTarget) => skillRoots.some((root) => skillTarget.startsWith(root))),
     skillTargets.join(", ") || "本机 fixture 没有技能",
   );
+  const restoredLinkedSkill = path.join(target, "skills", "linked-skill", "helper.txt");
+  result.ok(
+    "环境备份: 符号链接技能恢复为实体目录且内容完整",
+    isFile(restoredLinkedSkill) && fs.readFileSync(restoredLinkedSkill, "utf8") === "linked-content\n" &&
+      !fs.lstatSync(path.join(target, "skills", "linked-skill")).isSymbolicLink(),
+    restoredLinkedSkill,
+  );
+
+  // Bundled source for a local plugin whose folder is missing (the new-machine
+  // case). Rewrite a copy of the manifest with a non-existent target path.
+  {
+    const zip = require("./zip");
+    const backupModule = require("./backup");
+    const original = backupModule.peekBackup(file);
+    const copied = JSON.parse(JSON.stringify(original.manifest));
+    const row = (copied.localPlugins ?? []).find((plugin) => plugin.name === "fake-local-only");
+    const restoredPluginDir = path.join(fixture.work, "restored-local-plugin");
+    row.path = restoredPluginDir;
+    const rebuilt = path.join(fixture.work, "bundled-local-plugin.zip");
+    const zipEntries = [...original.entries.entries()].map(([name, data]) =>
+      name === "manifest.json" ? { name, data: Buffer.from(JSON.stringify(copied, null, 2)) } : { name, data },
+    );
+    fs.writeFileSync(rebuilt, zip.createZip(zipEntries));
+    const bundledPlan = backupModule.planRestore(target, rebuilt, { profileName: FIXTURE_PROFILE, agentsBase });
+    const bundledAction = bundledPlan.actions.find((action) => action.kind === "local-plugin");
+    backupModule.applyRestore(bundledPlan, { home: target });
+    result.ok(
+      "环境备份: 本地插件源码可写回缺失的原路径",
+      bundledAction !== undefined && bundledAction.target === restoredPluginDir &&
+        isFile(path.join(restoredPluginDir, "src", "index.js")) &&
+        fs.readFileSync(path.join(restoredPluginDir, "src", "index.js"), "utf8") === "export const answer = 42;\n",
+      bundledAction === undefined ? "计划里没有 local-plugin 动作" : bundledAction.target,
+    );
+  }
 
   // Tampering: a bundle whose bytes no longer match its manifest must be refused
   // rather than written, or a corrupted download would silently win.
